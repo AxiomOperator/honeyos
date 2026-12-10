@@ -4,20 +4,43 @@ Events API blueprint.
 
 import csv
 import io
-import json
 from datetime import datetime, timezone
 
-from flask import Blueprint, Response, current_app, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
 from models import Event, db
 from services.event_processor import EventProcessor
-from utils.helpers import generate_id
+from utils.pagination import BadRequest, page_count, parse_pagination, parse_utc_datetime
 
 events_bp = Blueprint("events", __name__)
 
+# Rows fetched per database round-trip while streaming an export.
+EXPORT_BATCH_SIZE = 1000
+
+# A spreadsheet treats a cell starting with one of these as a formula.
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_safe(value) -> str:
+    """Render *value* for CSV so spreadsheets will not evaluate it.
+
+    Attacker-controlled text such as ``=HYPERLINK(...)`` would otherwise
+    run when the export is opened in Excel or LibreOffice.  Quoting and
+    embedded quotes are handled by :mod:`csv`.
+    """
+    if value is None:
+        return ""
+    text = str(value)
+    if text.startswith(_FORMULA_PREFIXES):
+        return "'" + text
+    return text
+
 
 def _apply_event_filters(query):
-    """Apply standard event filters from request.args to a query."""
+    """Apply standard event filters from request.args to a query.
+
+    Raises :class:`BadRequest` for malformed dates.
+    """
     event_type = request.args.get("event_type")
     if event_type:
         query = query.filter(Event.event_type == event_type)
@@ -36,19 +59,11 @@ def _apply_event_filters(query):
 
     start_date = request.args.get("start_date")
     if start_date:
-        try:
-            dt = datetime.fromisoformat(start_date)
-            query = query.filter(Event.timestamp >= dt)
-        except ValueError:
-            pass
+        query = query.filter(Event.timestamp >= parse_utc_datetime(start_date, "start_date"))
 
     end_date = request.args.get("end_date")
     if end_date:
-        try:
-            dt = datetime.fromisoformat(end_date)
-            query = query.filter(Event.timestamp <= dt)
-        except ValueError:
-            pass
+        query = query.filter(Event.timestamp <= parse_utc_datetime(end_date, "end_date"))
 
     return query
 
@@ -59,31 +74,31 @@ def list_events():
     List events with pagination and optional filters.
 
     Query params:
-        limit      (int)  default 50
-        offset     (int)  default 0
+        page       (int)  default 1
+        per_page   (int)  default 50, max 200 (``limit`` accepted as alias)
         event_type (str)
+        source_ip  (str)
         protocol   (str)
         severity   (str)
-        start_date (ISO-8601)
+        start_date (ISO-8601; offsets are converted to UTC)
         end_date   (ISO-8601)
     """
-    per_page = min(int(request.args.get("per_page", request.args.get("limit", 50))), 500)
-    page = max(int(request.args.get("page", 1)), 1)
-    offset = (page - 1) * per_page
+    try:
+        page, per_page = parse_pagination(request.args)
+        base_query = _apply_event_filters(Event.query)
+        # Use count(*) so SQLite can scan the smallest secondary index rather
+        # than the main table B-tree (which is bloated by large TEXT columns).
+        count_query = _apply_event_filters(
+            db.session.query(db.func.count()).select_from(Event)
+        )
+    except BadRequest as exc:
+        return exc.response()
 
-    base_query = _apply_event_filters(Event.query)
-
-    # Use count(*) so SQLite can scan the smallest secondary index rather
-    # than the main table B-tree (which is bloated by large TEXT columns).
-    count_query = _apply_event_filters(
-        db.session.query(db.func.count()).select_from(Event)
-    )
     total = count_query.scalar()
-    pages = max((total + per_page - 1) // per_page, 1)
     events = (
         base_query
         .order_by(Event.timestamp.desc())
-        .offset(offset)
+        .offset((page - 1) * per_page)
         .limit(per_page)
         .all()
     )
@@ -93,44 +108,82 @@ def list_events():
         "total": total,
         "page": page,
         "per_page": per_page,
-        "pages": pages,
+        "pages": page_count(total, per_page),
     })
+
+
+_EXPORT_HEADER = [
+    "ID", "Timestamp", "Event Type", "Protocol", "Source IP",
+    "Source Port", "Destination Port", "Severity", "Details",
+    "Session ID", "User Agent",
+]
 
 
 @events_bp.route("/api/events/export", methods=["GET"])
 def export_events():
-    """Export all matching events as a CSV file."""
-    query = _apply_event_filters(Event.query)
-    events = query.order_by(Event.timestamp.desc()).all()
+    """Stream all matching events as a CSV file.
 
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow([
-        "ID", "Timestamp", "Event Type", "Protocol", "Source IP",
-        "Source Port", "Destination Port", "Severity", "Details",
-        "Session ID", "User Agent",
-    ])
-    for e in events:
-        details = e.details or ""
-        if isinstance(details, dict):
-            details = json.dumps(details)
-        writer.writerow([
-            e.id,
-            e.timestamp.isoformat() + "Z" if e.timestamp else "",
-            e.event_type,
-            e.protocol,
-            e.source_ip,
-            e.source_port or "",
-            e.destination_port or "",
-            e.severity,
-            details,
-            e.session_id or "",
-            e.user_agent or "",
-        ])
+    Rows are read in keyset-paginated batches and written as they are
+    produced, so memory use does not grow with the number of events.
+    """
+    try:
+        _apply_event_filters(Event.query)  # validate before streaming starts
+    except BadRequest as exc:
+        return exc.response()
+
+    def generate():
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+
+        def flush() -> str:
+            data = buf.getvalue()
+            buf.seek(0)
+            buf.truncate(0)
+            return data
+
+        writer.writerow(_EXPORT_HEADER)
+        yield flush()
+
+        last_key = None
+        while True:
+            query = _apply_event_filters(Event.query)
+            if last_key is not None:
+                ts, eid = last_key
+                query = query.filter(db.or_(
+                    Event.timestamp < ts,
+                    db.and_(Event.timestamp == ts, Event.id < eid),
+                ))
+            batch = (
+                query.order_by(Event.timestamp.desc(), Event.id.desc())
+                .limit(EXPORT_BATCH_SIZE)
+                .all()
+            )
+            if not batch:
+                break
+            for e in batch:
+                writer.writerow([csv_safe(v) for v in (
+                    e.id,
+                    e.timestamp.isoformat() + "Z" if e.timestamp else "",
+                    e.event_type,
+                    e.protocol,
+                    e.source_ip,
+                    e.source_port if e.source_port is not None else "",
+                    e.destination_port if e.destination_port is not None else "",
+                    e.severity,
+                    e.details or "",
+                    e.session_id or "",
+                    e.user_agent or "",
+                )])
+            yield flush()
+            last = batch[-1]
+            last_key = (last.timestamp, last.id)
+            db.session.expunge_all()
+            if len(batch) < EXPORT_BATCH_SIZE:
+                break
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     return Response(
-        buf.getvalue(),
+        stream_with_context(generate()),
         mimetype="text/csv",
         headers={
             "Content-Disposition": f'attachment; filename="honeyos-events-{today}.csv"',
@@ -156,7 +209,7 @@ def create_event():
 @events_bp.route("/api/events/<event_id>", methods=["GET"])
 def get_event(event_id: str):
     """Get a single event by ID, including its related session."""
-    event = Event.query.get(event_id)
+    event = db.session.get(Event, event_id)
     if event is None:
         return jsonify({"error": "Event not found"}), 404
 

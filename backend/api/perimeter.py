@@ -11,6 +11,7 @@ from flask import Blueprint, current_app, jsonify, request
 
 from models import DeclaredPort, PerimeterScan, CensysSnapshot, db
 from models import _iso_utc
+from utils.pagination import BadRequest, page_count, parse_pagination
 
 logger = logging.getLogger(__name__)
 
@@ -60,13 +61,27 @@ def list_declared_ports():
 @perimeter_bp.route("/api/perimeter/declared-ports", methods=["POST"])
 def add_declared_port():
     """Add a user-declared port."""
-    data = request.get_json(force=True)
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "validation", "message": "JSON object body required"}), 400
     port = data.get("port")
     label = data.get("label", "")
     transport = data.get("transport", "tcp")
 
     if not port or not label:
         return jsonify({"error": "validation", "message": "port and label are required"}), 400
+    if isinstance(port, bool):
+        port = None
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = None
+    if port is None or not 1 <= port <= 65535:
+        return jsonify({"error": "validation", "message": "port must be an integer 1-65535"}), 400
+    if transport not in ("tcp", "udp"):
+        return jsonify({"error": "validation", "message": "transport must be 'tcp' or 'udp'"}), 400
+    if not isinstance(label, str) or len(label) > 128:
+        return jsonify({"error": "validation", "message": "label must be a string of at most 128 characters"}), 400
 
     existing = DeclaredPort.query.filter_by(port=port, transport=transport).first()
     if existing:
@@ -81,7 +96,7 @@ def add_declared_port():
 @perimeter_bp.route("/api/perimeter/declared-ports/<int:port_id>", methods=["DELETE"])
 def remove_declared_port(port_id: int):
     """Remove a user-declared port. Rejects honeypot-sourced entries."""
-    dp = DeclaredPort.query.get(port_id)
+    dp = db.session.get(DeclaredPort, port_id)
     if not dp:
         return jsonify({"error": "not_found", "message": "Declared port not found"}), 404
     if dp.source == "honeypot":
@@ -107,19 +122,26 @@ def sync_declared_ports():
 
 @perimeter_bp.route("/api/perimeter/scans", methods=["GET"])
 def list_scans():
-    """Paginated list of drift scan results."""
-    page = request.args.get("page", 1, type=int)
-    per_page = request.args.get("per_page", 20, type=int)
+    """Paginated list of drift scan results (per_page default 20, max 200)."""
+    try:
+        page, per_page = parse_pagination(request.args, default_per_page=20)
+    except BadRequest as exc:
+        return exc.response()
 
-    q = PerimeterScan.query.order_by(PerimeterScan.timestamp.desc())
-    pagination = q.paginate(page=page, per_page=per_page, error_out=False)
+    total = PerimeterScan.query.count()
+    scans = (
+        PerimeterScan.query.order_by(PerimeterScan.timestamp.desc())
+        .offset((page - 1) * per_page)
+        .limit(per_page)
+        .all()
+    )
 
     return jsonify({
-        "items": [s.to_dict() for s in pagination.items],
-        "total": pagination.total,
-        "page": pagination.page,
-        "per_page": pagination.per_page,
-        "pages": pagination.pages,
+        "items": [s.to_dict() for s in scans],
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "pages": page_count(total, per_page),
     })
 
 

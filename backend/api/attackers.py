@@ -6,77 +6,16 @@ aggregated data.
 from flask import Blueprint, current_app, jsonify, request
 
 from models import Event, IPGeoCache, db, _iso_utc
+from utils.pagination import BadRequest, page_count, parse_pagination
 
 attackers_bp = Blueprint("attackers", __name__)
 
+# Blocked IPs considered when sorting by blocked status.  Blocks are held in
+# memory by the throttler; this bounds the size of the SQL IN list.
+MAX_BLOCKED_SORT_IPS = 500
 
-@attackers_bp.route("/api/attackers", methods=["GET"])
-def list_attackers():
-    """
-    Paginated list of unique attacker IPs with aggregated data.
 
-    Query params:
-        page         (int)  default 1
-        per_page     (int)  default 25
-        protocol     (str)  filter by protocol
-        country_code (str)  filter by country code (post-query)
-        search       (str)  IP substring match
-        sort_by      (str)  'count' | 'last_seen', default 'last_seen'
-    """
-    page = max(int(request.args.get("page", 1)), 1)
-    per_page = min(int(request.args.get("per_page", 25)), 100)
-    protocol = request.args.get("protocol")
-    country_code = request.args.get("country_code")
-    search = request.args.get("search")
-    sort_by = request.args.get("sort_by", "last_seen")
-
-    # Base query: group by source_ip with aggregates
-    query = db.session.query(
-        Event.source_ip,
-        db.func.count(Event.id).label("event_count"),
-        db.func.max(Event.timestamp).label("last_seen"),
-        db.func.min(Event.timestamp).label("first_seen"),
-    )
-
-    # Apply filters before grouping
-    if protocol:
-        query = query.filter(Event.protocol == protocol)
-    if search:
-        query = query.filter(Event.source_ip.contains(search))
-
-    query = query.group_by(Event.source_ip)
-
-    # Sort
-    if sort_by == "last_seen":
-        query = query.order_by(db.text("last_seen DESC"))
-    else:
-        query = query.order_by(db.text("event_count DESC"))
-
-    # Execute full query for post-filtering and pagination
-    all_results = query.all()
-
-    # Collect distinct protocols per IP
-    protocol_query = (
-        db.session.query(Event.source_ip, Event.protocol)
-        .distinct()
-    )
-    if protocol:
-        protocol_query = protocol_query.filter(Event.protocol == protocol)
-    if search:
-        protocol_query = protocol_query.filter(Event.source_ip.contains(search))
-
-    ip_protocols: dict[str, list[str]] = {}
-    for ip, proto in protocol_query.all():
-        ip_protocols.setdefault(ip, []).append(proto)
-
-    # Batch-fetch geo data
-    all_ips = [row.source_ip for row in all_results]
-    geo_cache: dict[str, IPGeoCache] = {}
-    if all_ips:
-        cached = IPGeoCache.query.filter(IPGeoCache.ip.in_(all_ips)).all()
-        geo_cache = {g.ip: g for g in cached}
-
-    # Build throttle lookup: ip -> [{protocol, expires_in}]
+def _blocked_by_ip() -> dict[str, list[dict]]:
     throttle_by_ip: dict[str, list[dict]] = {}
     throttler = getattr(current_app, "connection_throttler", None)
     if throttler is not None:
@@ -85,51 +24,118 @@ def list_attackers():
                 "protocol": entry["protocol"],
                 "expires_in": entry["expires_in"],
             })
+    return throttle_by_ip
 
-    # Build items with geo data, applying country_code filter post-query
+
+def _geo_fields(geo: IPGeoCache | None) -> dict:
+    return {
+        "country": geo.country if geo else None,
+        "country_code": geo.country_code if geo else None,
+        "city": geo.city if geo else None,
+        "org": geo.org if geo else None,
+        "isp": geo.isp if geo else None,
+        "lat": geo.lat if geo else None,
+        "lon": geo.lon if geo else None,
+    }
+
+
+@attackers_bp.route("/api/attackers", methods=["GET"])
+def list_attackers():
+    """
+    Paginated list of unique attacker IPs with aggregated data.
+
+    Filtering, sorting and paging all happen in SQL; geo, protocol and
+    throttle details are then fetched for the returned page only.
+
+    Query params:
+        page         (int)  default 1
+        per_page     (int)  default 25, max 100
+        protocol     (str)  filter by protocol
+        country_code (str)  filter by country code
+        search       (str)  IP substring match
+        sort_by      (str)  'last_seen' (default) | 'count' | 'blocked'
+    """
+    try:
+        page, per_page = parse_pagination(request.args, default_per_page=25, max_per_page=100)
+    except BadRequest as exc:
+        return exc.response()
+    protocol = request.args.get("protocol")
+    country_code = request.args.get("country_code")
+    search = request.args.get("search")
+    sort_by = request.args.get("sort_by", "last_seen")
+
+    event_count = db.func.count(Event.id).label("event_count")
+    last_seen = db.func.max(Event.timestamp).label("last_seen")
+    first_seen = db.func.min(Event.timestamp).label("first_seen")
+
+    grouped = db.session.query(Event.source_ip, event_count, last_seen, first_seen)
+    if protocol:
+        grouped = grouped.filter(Event.protocol == protocol)
+    if search:
+        grouped = grouped.filter(Event.source_ip.contains(search, autoescape=True))
+    if country_code:
+        grouped = (
+            grouped.join(IPGeoCache, IPGeoCache.ip == Event.source_ip)
+            .filter(db.func.upper(IPGeoCache.country_code) == country_code.upper())
+        )
+    grouped = grouped.group_by(Event.source_ip)
+
+    total = db.session.query(db.func.count()).select_from(grouped.subquery()).scalar() or 0
+
+    throttle_by_ip = _blocked_by_ip()
+
+    if sort_by == "blocked":
+        blocked_ips = list(throttle_by_ip)[:MAX_BLOCKED_SORT_IPS]
+        if blocked_ips:
+            is_blocked = db.case((Event.source_ip.in_(blocked_ips), 1), else_=0)
+            ordering = [is_blocked.desc(), last_seen.desc()]
+        else:
+            ordering = [last_seen.desc()]
+    elif sort_by == "count":
+        ordering = [event_count.desc(), Event.source_ip]
+    else:
+        ordering = [last_seen.desc(), Event.source_ip]
+
+    rows = (
+        grouped.order_by(*ordering)
+        .offset((page - 1) * per_page)
+        .limit(per_page)
+        .all()
+    )
+
+    page_ips = [row.source_ip for row in rows]
+    geo_cache: dict[str, IPGeoCache] = {}
+    ip_protocols: dict[str, list[str]] = {}
+    if page_ips:
+        geo_cache = {g.ip: g for g in IPGeoCache.query.filter(IPGeoCache.ip.in_(page_ips)).all()}
+        protocol_query = (
+            db.session.query(Event.source_ip, Event.protocol)
+            .filter(Event.source_ip.in_(page_ips))
+            .distinct()
+        )
+        if protocol:
+            protocol_query = protocol_query.filter(Event.protocol == protocol)
+        for ip, proto in protocol_query.all():
+            ip_protocols.setdefault(ip, []).append(proto)
+
     items = []
-    for row in all_results:
-        geo = geo_cache.get(row.source_ip)
-
-        # Country filter applied post-query against geo cache
-        if country_code:
-            if not geo or (geo.country_code or "").upper() != country_code.upper():
-                continue
-
-        entry = {
+    for row in rows:
+        items.append({
             "ip": row.source_ip,
             "event_count": row.event_count,
             "first_seen": _iso_utc(row.first_seen),
             "last_seen": _iso_utc(row.last_seen),
             "protocols": sorted(ip_protocols.get(row.source_ip, [])),
-            "country": geo.country if geo else None,
-            "country_code": geo.country_code if geo else None,
-            "city": geo.city if geo else None,
-            "org": geo.org if geo else None,
-            "isp": geo.isp if geo else None,
-            "lat": geo.lat if geo else None,
-            "lon": geo.lon if geo else None,
+            **_geo_fields(geo_cache.get(row.source_ip)),
             "throttled": throttle_by_ip.get(row.source_ip, []),
-        }
-        items.append(entry)
-
-    # Sort by blocked status if requested
-    if sort_by == "blocked":
-        items.sort(key=lambda x: (len(x["throttled"]) > 0, x["throttled"][0]["expires_in"] if x["throttled"] else 0), reverse=True)
-
-    # Paginate the filtered results
-    total = len(items)
-    pages = max((total + per_page - 1) // per_page, 1)
-    start = (page - 1) * per_page
-    end = start + per_page
-    paginated_items = items[start:end]
+        })
 
     return jsonify({
-        "items": paginated_items,
+        "items": items,
         "total": total,
         "page": page,
         "per_page": per_page,
-        "pages": pages,
+        "pages": page_count(total, per_page),
     })
 
 
@@ -159,30 +165,12 @@ def get_attacker(ip: str):
         .all()
     )
 
-    geo = IPGeoCache.query.filter_by(ip=ip).first()
-
-    throttle_list: list[dict] = []
-    throttler = getattr(current_app, "connection_throttler", None)
-    if throttler is not None:
-        for entry in throttler.get_all_blocked():
-            if entry["ip"] == ip:
-                throttle_list.append({
-                    "protocol": entry["protocol"],
-                    "expires_in": entry["expires_in"],
-                })
-
     return jsonify({
         "ip": row.source_ip,
         "event_count": row.event_count,
         "first_seen": _iso_utc(row.first_seen),
         "last_seen": _iso_utc(row.last_seen),
         "protocols": protocols,
-        "country": geo.country if geo else None,
-        "country_code": geo.country_code if geo else None,
-        "city": geo.city if geo else None,
-        "org": geo.org if geo else None,
-        "isp": geo.isp if geo else None,
-        "lat": geo.lat if geo else None,
-        "lon": geo.lon if geo else None,
-        "throttled": throttle_list,
+        **_geo_fields(db.session.get(IPGeoCache, ip)),
+        "throttled": _blocked_by_ip().get(ip, []),
     })

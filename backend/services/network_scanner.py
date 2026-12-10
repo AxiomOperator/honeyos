@@ -13,6 +13,9 @@ from utils.helpers import generate_id, parse_json_field
 
 logger = logging.getLogger(__name__)
 
+# The whole TCP range is allowed; the API runs one scan at a time.
+MAX_PORTS_PER_SCAN = 65535
+
 
 class NetworkScanner:
     """Simple TCP connect scanner suitable for Raspberry-Pi-class hardware."""
@@ -33,19 +36,31 @@ class NetworkScanner:
         Scan *target_host* for open TCP ports in *port_range*.
 
         Returns a dict with ``open_ports``, ``scan_duration_ms``, and
-        ``target_host``.
+        ``target_host``.  Raises ``ValueError`` for an invalid port range
+        or a host that does not resolve.
         """
+        first, last = int(port_range[0]), int(port_range[1])
+        if not (1 <= first <= last <= 65535):
+            raise ValueError(f"invalid port range {first}-{last}")
+
+        # Resolve once, so an unresolvable host fails fast instead of once
+        # per port.
+        try:
+            address = socket.gethostbyname(target_host)
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"cannot resolve {target_host!r}: {exc}") from exc
+
         start = time.monotonic()
         open_ports: list[int] = []
 
-        for port in range(port_range[0], port_range[1] + 1):
+        for port in range(first, last + 1):
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                     s.settimeout(timeout)
-                    result = s.connect_ex((target_host, port))
+                    result = s.connect_ex((address, port))
                     if result == 0:
                         open_ports.append(port)
-            except (socket.error, OSError):
+            except OSError:
                 continue
 
         elapsed_ms = int((time.monotonic() - start) * 1000)

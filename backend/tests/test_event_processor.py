@@ -21,7 +21,7 @@ class TestProcessEvent:
                 "severity": "high",
             })
             assert event.id is not None
-            assert Event.query.get(event.id) is not None
+            assert db.session.get(Event, event.id) is not None
 
     def test_event_fields(self, app):
         with app.app_context():
@@ -285,3 +285,115 @@ class TestIncrementDailyStat:
             telnet_stat = DailyStat.query.filter_by(date=today, protocol="telnet").first()
             assert ssh_stat.total_events == 1
             assert telnet_stat.total_events == 1
+
+
+class TestHoneytokenBeforeThrottle:
+    def test_blocked_ip_using_planted_password_is_persisted(self, app):
+        from services import deception
+
+        with app.app_context():
+            planted = deception.get_secrets()["db_password"]
+            throttler = MagicMock()
+            throttler.is_blocked.return_value = True
+            alert_service = MagicMock()
+            processor = EventProcessor(alert_service=alert_service,
+                                       connection_throttler=throttler)
+            event = processor.process_event({
+                "event_type": "authentication",
+                "protocol": "ssh",
+                "source_ip": "10.0.0.9",
+                "destination_port": 2222,
+                "details": {"username": "root", "password": planted},
+            })
+            assert event is not None
+            assert event.severity == "critical"
+            assert json.loads(event.details)["honeytoken"] is True
+            alert_service.check_conditions.assert_called_once()
+
+    def test_blocked_ip_canary_trigger_is_persisted(self, app):
+        with app.app_context():
+            throttler = MagicMock()
+            throttler.is_blocked.return_value = True
+            processor = EventProcessor(connection_throttler=throttler)
+            event = processor.process_event({
+                "event_type": "canarytoken_triggered",
+                "protocol": "canary",
+                "source_ip": "10.0.0.9",
+                "severity": "critical",
+            })
+            assert event is not None
+
+    def test_blocked_ip_ordinary_critical_event_is_dropped(self, app):
+        with app.app_context():
+            throttler = MagicMock()
+            throttler.is_blocked.return_value = True
+            processor = EventProcessor(connection_throttler=throttler)
+            assert processor.process_event({
+                "event_type": "file_operation",
+                "protocol": "ftp",
+                "source_ip": "10.0.0.9",
+                "severity": "critical",
+            }) is None
+
+
+class TestConcurrentInteractionCount:
+    def test_parallel_events_do_not_lose_increments(self, tmp_path):
+        import threading
+
+        from tests.file_db import file_backed_app
+
+        with file_backed_app(tmp_path) as app:
+            self._run(app, threading)
+
+    @staticmethod
+    def _run(app, threading):
+        with app.app_context():
+            db.session.add(Honeypot(id=generate_id(), name="SSH", protocol="ssh",
+                                    port=2222, total_interactions=0))
+            db.session.commit()
+
+        processor = EventProcessor()
+        errors: list[Exception] = []
+
+        def worker() -> None:
+            try:
+                with app.app_context():
+                    for _ in range(10):
+                        processor.process_event({
+                            "event_type": "connection",
+                            "protocol": "ssh",
+                            "source_ip": "10.0.0.1",
+                            "destination_port": 2222,
+                        })
+                    db.session.remove()
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors
+        with app.app_context():
+            hp = Honeypot.query.filter_by(protocol="ssh").first()
+            assert hp.total_interactions == 40
+
+
+class TestGeoIPFailureKeepsSessionUsable:
+    @patch("services.event_processor.Config")
+    def test_event_persisted_when_geoip_raises(self, mock_config, app):
+        mock_config.GEOIP_ENABLED = True
+        with app.app_context():
+            processor = EventProcessor()
+            processor.geoip_service = MagicMock()
+            processor.geoip_service.lookup.side_effect = RuntimeError("boom")
+            event = processor.process_event({
+                "event_type": "connection",
+                "protocol": "ssh",
+                "source_ip": "8.8.8.8",
+                "destination_port": 2222,
+            })
+            assert event is not None
+            assert db.session.get(Event, event.id) is not None

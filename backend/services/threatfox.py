@@ -8,13 +8,18 @@ to identify known malware families.
 import json
 import logging
 import re
-from datetime import datetime, timezone
 
 import requests
 
 logger = logging.getLogger(__name__)
 
 _THREATFOX_API_URL = "https://threatfox-api.abuse.ch/api/v1/"
+REQUEST_TIMEOUT_SECONDS = 8
+
+# IOCs come from attacker-typed commands, so one session can yield
+# thousands.  Only the first MAX_IOCS (source IP first, then in command
+# order) are looked up.
+MAX_IOCS = 25
 
 # Regex patterns for IOC extraction from command text
 _IP_RE = re.compile(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b")
@@ -38,8 +43,11 @@ _DOMAIN_CMD_RE = re.compile(
 )
 
 
-def extract_iocs(session) -> list[str]:
-    """Pull unique IOCs from a session's source IP and commands."""
+def extract_iocs(session, limit: int | None = MAX_IOCS) -> list[str]:
+    """Pull unique IOCs from a session's source IP and commands.
+
+    At most *limit* IOCs are returned (``None`` for no limit).
+    """
     iocs: list[str] = []
     seen: set[str] = set()
 
@@ -62,6 +70,8 @@ def extract_iocs(session) -> list[str]:
 
     if isinstance(commands_raw, list):
         for entry in commands_raw:
+            if limit is not None and len(iocs) >= limit:
+                break
             text = ""
             if isinstance(entry, dict):
                 text = entry.get("command", "")
@@ -96,7 +106,7 @@ def extract_iocs(session) -> list[str]:
             for domain in _DOMAIN_URL_RE.findall(text):
                 _add(domain)
 
-    return iocs
+    return iocs[:limit] if limit is not None else iocs
 
 
 class ThreatFoxService:
@@ -104,10 +114,6 @@ class ThreatFoxService:
 
     def __init__(self, api_key: str) -> None:
         self.api_key = api_key
-
-    def is_available(self) -> bool:
-        """Return True if the service has a configured API key."""
-        return bool(self.api_key)
 
     def search_ioc(self, ioc: str) -> list[dict]:
         """Search ThreatFox for a single IOC string.
@@ -119,7 +125,7 @@ class ThreatFoxService:
                 _THREATFOX_API_URL,
                 json={"query": "search_ioc", "search_term": ioc},
                 headers={"Auth-Key": self.api_key},
-                timeout=15,
+                timeout=REQUEST_TIMEOUT_SECONDS,
             )
         except requests.RequestException:
             logger.warning("ThreatFox request failed for IOC %s", ioc)
@@ -129,7 +135,11 @@ class ThreatFoxService:
             logger.warning("ThreatFox returned status %d for IOC %s", resp.status_code, ioc)
             return []
 
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError:
+            logger.warning("ThreatFox returned invalid JSON for IOC %s", ioc)
+            return []
         query_status = data.get("query_status", "unknown")
         if query_status != "ok":
             logger.info("ThreatFox query_status=%s for IOC %s", query_status, ioc)
@@ -152,26 +162,3 @@ class ThreatFoxService:
                 "source": "threatfox",
             })
         return matches
-
-    def analyze_session(self, session) -> dict:
-        """Extract IOCs from a session and query ThreatFox for each.
-
-        Returns a structured result dict suitable for JSON storage.
-        """
-        iocs = extract_iocs(session)
-        logger.info("ThreatFox analyzing session %s — extracted %d IOCs: %s",
-                     session.id, len(iocs), iocs)
-        all_matches: list[dict] = []
-
-        for ioc in iocs:
-            matches = self.search_ioc(ioc)
-            if matches:
-                logger.info("ThreatFox found %d match(es) for IOC %s", len(matches), ioc)
-            all_matches.extend(matches)
-
-        logger.info("ThreatFox analysis complete — %d total matches", len(all_matches))
-        return {
-            "iocs_searched": iocs,
-            "matches": all_matches,
-            "analyzed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        }

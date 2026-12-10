@@ -28,12 +28,87 @@ def generate_id():
     return uuid.uuid4().hex[:12]
 
 
-def get_db(path):
+def get_db(path, read_only=False):
+    """Open the database.  A read-only connection cannot write anything,
+    which is how --dry-run guarantees it changes nothing."""
+    if read_only:
+        uri = "file:" + os.path.abspath(path).replace("\\", "/") + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     return conn
+
+
+# Rows selected per batch, and ids per DELETE statement.  Short statements
+# hold SQLite's write lock only briefly, so a running app can keep writing.
+DELETE_BATCH_SIZE = 50_000
+DELETE_CHUNK_SIZE = 500
+
+
+def batched_delete(conn, table, where_sql, params):
+    """Delete matching rows by id in chunks, committing as it goes.
+
+    Mirrors services/retention.py: rows are found with a read, then deleted
+    by primary key, so no long-running DELETE scan holds the write lock.
+    """
+    total = 0
+    while True:
+        ids = [row[0] for row in conn.execute(
+            f"SELECT id FROM {table} WHERE {where_sql} LIMIT ?",
+            (*params, DELETE_BATCH_SIZE),
+        )]
+        conn.commit()
+        if not ids:
+            break
+        for i in range(0, len(ids), DELETE_CHUNK_SIZE):
+            chunk = ids[i:i + DELETE_CHUNK_SIZE]
+            placeholders = ",".join("?" * len(chunk))
+            cur = conn.execute(f"DELETE FROM {table} WHERE id IN ({placeholders})", chunk)
+            conn.commit()
+            total += cur.rowcount
+        if len(ids) < DELETE_BATCH_SIZE:
+            break
+    return total
+
+
+def table_exists(conn, name):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
+def days_needing_aggregation(conn, first_day, cutoff_day):
+    """Days before *cutoff_day* with events whose stats are not finalized.
+
+    Only days about to be purged are aggregated: today's (and any retained
+    day's) stats are still changing, and aggregating them early would stamp
+    partial top-N data that services/retention.py then never recomputes.
+    """
+    has_stats = table_exists(conn, "daily_stats")
+    days = []
+    day = first_day
+    while day < cutoff_day:
+        start = f"{day} 00:00:00"
+        end = f"{day + timedelta(days=1)} 00:00:00"
+        protocols = {row[0] for row in conn.execute(
+            "SELECT DISTINCT protocol FROM events WHERE timestamp >= ? AND timestamp < ?",
+            (start, end),
+        ) if row[0]}
+        if protocols:
+            finalized = set()
+            if has_stats:
+                finalized = {row[0] for row in conn.execute(
+                    "SELECT protocol FROM daily_stats WHERE date = ? AND top_source_ips IS NOT NULL",
+                    (day.isoformat(),),
+                )}
+            if protocols - finalized:
+                days.append(day)
+        day += timedelta(days=1)
+    return days
 
 
 def ensure_daily_stats_table(conn):
@@ -174,15 +249,16 @@ def aggregate_day(conn, target_date):
     return created
 
 
-def main():
-    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv[0] in ("-h", "--help"):
         print("Usage: python purge_db.py <path-to-honeyos.db> [--dry-run]")
         print("  e.g. python purge_db.py /data/honeyos.db")
         print("  e.g. python purge_db.py data/honeyos.db --dry-run")
         sys.exit(1)
 
-    db_path = sys.argv[1]
-    dry_run = "--dry-run" in sys.argv
+    db_path = argv[0]
+    dry_run = "--dry-run" in argv
 
     if not os.path.exists(db_path):
         print(f"Error: database not found at {db_path}")
@@ -190,10 +266,13 @@ def main():
 
     file_size_mb = os.path.getsize(db_path) / (1024 * 1024)
     print(f"Database: {db_path} ({file_size_mb:.1f} MB)")
+    if dry_run:
+        print("DRY RUN -- opened read-only; nothing will be changed")
     print()
 
-    conn = get_db(db_path)
-    ensure_daily_stats_table(conn)
+    conn = get_db(db_path, read_only=dry_run)
+    if not dry_run:
+        ensure_daily_stats_table(conn)
 
     # --- Step 1: Current state ---
     total_events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
@@ -202,7 +281,7 @@ def main():
         "SELECT COUNT(*) FROM sessions WHERE status = 'active'"
     ).fetchone()[0]
 
-    print(f"Current state:")
+    print("Current state:")
     print(f"  Events:          {total_events:,}")
     print(f"  Sessions:        {total_sessions:,} ({active_sessions:,} active)")
     print()
@@ -235,21 +314,13 @@ def main():
         print(f"  {row['day']}: {row['cnt']:>10,}{marker}")
     print()
 
-    # --- Step 4: Aggregate all days ---
-    print("Aggregating daily stats...")
-    day = oldest.date()
-    end_day = newest.date()
-    days_scanned = 0
-    total_created = 0
-    while day <= end_day:
-        count = aggregate_day(conn, day)
-        if count:
-            print(f"  {day}: {count} protocol(s) aggregated")
-        total_created += count
-        days_scanned += 1
-        day += timedelta(days=1)
-    print(f"  Scanned {days_scanned} days, created {total_created} stat rows")
-    print()
+    # Sessions are reaped by last activity when the column exists.
+    session_cols = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+    session_age = ("COALESCE(last_activity, start_time)"
+                   if "last_activity" in session_cols else "start_time")
+
+    # --- Step 4: Aggregate the days about to be purged ---
+    pending_days = days_needing_aggregation(conn, oldest.date(), cutoff.date())
 
     if dry_run:
         old_events = conn.execute(
@@ -260,51 +331,57 @@ def main():
             (cutoff_str,),
         ).fetchone()[0]
         stale_active = conn.execute(
-            "SELECT COUNT(*) FROM sessions WHERE status = 'active' AND start_time < ?",
+            f"SELECT COUNT(*) FROM sessions WHERE status = 'active' AND {session_age} < ?",
             (cutoff_str,),
         ).fetchone()[0]
-        print(f"DRY RUN -- would delete:")
-        print(f"  Events older than {RETENTION_DAYS} days:            {old_events:,}")
-        print(f"  Completed sessions older than {RETENTION_DAYS} days: {old_sessions:,}")
-        print(f"  Stale active sessions:                     {stale_active:,}")
+        print("DRY RUN -- would:")
+        print(f"  Aggregate daily stats for {len(pending_days)} day(s) before the cutoff")
+        print(f"  Delete events older than {RETENTION_DAYS} days:            {old_events:,}")
+        print(f"  Delete completed sessions older than {RETENTION_DAYS} days: {old_sessions:,}")
+        print(f"  Close stale active sessions:               {stale_active:,}")
         print()
         print("Run without --dry-run to execute.")
         conn.close()
         return
 
+    print("Aggregating daily stats for days before the cutoff...")
+    total_created = 0
+    for day in pending_days:
+        count = aggregate_day(conn, day)
+        if count:
+            print(f"  {day}: {count} protocol(s) aggregated")
+        total_created += count
+    print(f"  Aggregated {len(pending_days)} day(s), created {total_created} stat rows")
+    print()
+
     # --- Step 5: Delete old events ---
     print("Deleting events older than retention cutoff...")
-    conn.execute("DELETE FROM events WHERE timestamp < ?", (cutoff_str,))
-    deleted_events = conn.execute("SELECT changes()").fetchone()[0]
-    conn.commit()
+    deleted_events = batched_delete(conn, "events", "timestamp < ?", (cutoff_str,))
     print(f"  Deleted {deleted_events:,} events")
 
     # --- Step 6: Clean up sessions ---
     print("Cleaning up sessions...")
 
     # Delete stale active sessions with zero commands
-    conn.execute("""
-        DELETE FROM sessions
-        WHERE status = 'active'
-          AND start_time < ?
-          AND (commands_count IS NULL OR commands_count = 0)
-    """, (cutoff_str,))
-    deleted_empty = conn.execute("SELECT changes()").fetchone()[0]
+    deleted_empty = batched_delete(
+        conn, "sessions",
+        f"status = 'active' AND {session_age} < ? "
+        "AND (commands_count IS NULL OR commands_count = 0)",
+        (cutoff_str,),
+    )
 
     # Mark stale active sessions with commands as completed
-    conn.execute("""
-        UPDATE sessions SET status = 'completed', end_time = ?
-        WHERE status = 'active' AND start_time < ?
-    """, (cutoff_str, cutoff_str))
-    marked_completed = conn.execute("SELECT changes()").fetchone()[0]
+    cur = conn.execute(f"""
+        UPDATE sessions SET status = 'completed', end_time = {session_age}
+        WHERE status = 'active' AND {session_age} < ?
+    """, (cutoff_str,))
+    marked_completed = cur.rowcount
+    conn.commit()
 
     # Delete old completed sessions
-    conn.execute("""
-        DELETE FROM sessions
-        WHERE status != 'active' AND start_time < ?
-    """, (cutoff_str,))
-    deleted_sessions = conn.execute("SELECT changes()").fetchone()[0]
-    conn.commit()
+    deleted_sessions = batched_delete(
+        conn, "sessions", "status != 'active' AND start_time < ?", (cutoff_str,),
+    )
 
     print(f"  Deleted {deleted_empty:,} empty stale sessions")
     print(f"  Marked {marked_completed:,} stale sessions as completed")
@@ -322,7 +399,7 @@ def main():
     stat_rows = conn.execute("SELECT COUNT(*) FROM daily_stats").fetchone()[0]
     new_size_mb = os.path.getsize(db_path) / (1024 * 1024)
 
-    print(f"Final state:")
+    print("Final state:")
     print(f"  Events:          {remaining_events:,}")
     print(f"  Sessions:        {remaining_sessions:,}")
     print(f"  Daily stat rows: {stat_rows:,}")

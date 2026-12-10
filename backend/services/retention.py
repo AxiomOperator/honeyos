@@ -54,8 +54,9 @@ def aggregate_day(target_date) -> None:
     # Also discover protocols from events (in case real-time missed any)
     protocols = [
         row[0] for row in
-        db.session.query(db.distinct(Event.protocol))
+        db.session.query(Event.protocol)
         .filter(Event.timestamp >= day_start, Event.timestamp < day_end)
+        .distinct()
         .all()
         if row[0]
     ]
@@ -236,6 +237,12 @@ def enforce_retention(retention_days: int,
         "sessions", "status != 'active' AND start_time < :cutoff",
         {"cutoff": cutoff_str}, batch_size,
     )
+
+    # Keep the GeoIP cache bounded; stale entries are re-fetched on demand.
+    from services.geoip import prune_cache
+    pruned_geo = prune_cache()
+    if pruned_geo:
+        logger.info("Retention: pruned %d stale GeoIP cache entries", pruned_geo)
 
     # Always log, even for a no-op run -- silence must mean "not running",
     # never "ran but had nothing to do".
