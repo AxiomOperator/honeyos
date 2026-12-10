@@ -13,6 +13,14 @@ import struct
 import threading
 from datetime import datetime, timezone
 
+from services.protocols._common import (
+    MAX_LINE_BYTES,
+    Deadline,
+    accept_loop,
+    bind_tcp,
+    recv,
+    safe_process_event,
+)
 from utils.helpers import classify_auth_severity
 
 logger = logging.getLogger(__name__)
@@ -159,6 +167,127 @@ _IAC_NEGOTIATION = (
 )
 
 
+_IAC_B = 255
+_SB_B = 250
+_SE_B = 240
+_NEGOTIATION_VERBS = (251, 252, 253, 254)  # WILL WONT DO DONT
+
+
+class TelnetStream:
+    """A telnet client's input: IAC sequences stripped inline, lines framed
+    per RFC 854 and capped in length.
+
+    * IAC WILL/WONT/DO/DONT and IAC SB ... IAC SE are consumed wherever they
+      appear (not just during an initial drain window), so negotiation that
+      arrives late never ends up inside a username or command.
+    * CR LF and CR NUL each end one line: the LF/NUL after a CR is swallowed
+      even when it arrives in the next segment or the next ``readline``.
+    * No input byte is ever discarded by the drain step.
+    """
+
+    def __init__(self, sock: socket.socket, deadline: Deadline,
+                 max_line: int = MAX_LINE_BYTES) -> None:
+        self.sock = sock
+        self.deadline = deadline
+        self.max_line = max_line
+        self._buf = bytearray()
+        self._echo = bytearray()
+        self._after_cr = False
+
+    # -- low level -------------------------------------------------------
+    def _flush_echo(self) -> None:
+        if self._echo:
+            self.deadline.apply(self.sock)
+            self.sock.sendall(bytes(self._echo))
+            self._echo.clear()
+
+    def _fill(self, idle: float | None = None) -> bool:
+        self._flush_echo()
+        chunk = recv(self.sock, 4096, self.deadline, idle)
+        if not chunk:
+            return False
+        self._buf += chunk
+        return True
+
+    def drain_negotiation(self, wait: float = 0.5) -> None:
+        """Give the client *wait* seconds to answer our option negotiation.
+        Whatever arrives is kept and parsed by ``readline``."""
+        try:
+            self._fill(idle=wait)
+        except (socket.timeout, OSError):
+            pass
+
+    def _next_byte(self) -> int | None:
+        """Next data byte with telnet commands removed; None on EOF."""
+        buf = self._buf
+        while True:
+            if not buf:
+                if not self._fill():
+                    return None
+                continue
+            b = buf[0]
+            if b != _IAC_B:
+                del buf[0]
+                return b
+            if len(buf) < 2:
+                if not self._fill():
+                    return None
+                continue
+            verb = buf[1]
+            if verb == _IAC_B:  # escaped 0xFF data byte
+                del buf[:2]
+                return _IAC_B
+            if verb in _NEGOTIATION_VERBS:
+                if len(buf) < 3:
+                    if not self._fill():
+                        return None
+                    continue
+                del buf[:3]
+                continue
+            if verb == _SB_B:
+                end = buf.find(bytes([_IAC_B, _SE_B]), 2)
+                if end < 0:
+                    if len(buf) > self.max_line:
+                        buf.clear()  # bogus subnegotiation: drop it
+                    if not self._fill():
+                        return None
+                    continue
+                del buf[:end + 2]
+                continue
+            del buf[:2]  # other two-byte commands (NOP, GA, AYT, ...)
+
+    # -- lines -------------------------------------------------------------
+    def readline(self, echo: bool = True) -> str | None:
+        """Read one line; None on EOF, timeout or session deadline."""
+        line = bytearray()
+        try:
+            while True:
+                b = self._next_byte()
+                if b is None:
+                    return None
+                if self._after_cr:
+                    self._after_cr = False
+                    if b in (0x0A, 0x00):
+                        continue
+                if b in (0x0D, 0x0A):
+                    self._after_cr = b == 0x0D
+                    self._echo += b"\r\n"
+                    self._flush_echo()
+                    break
+                if b in (0x7F, 0x08):
+                    if line:
+                        del line[-1]
+                        if echo:
+                            self._echo += b"\x08 \x08"
+                elif len(line) < self.max_line:
+                    line.append(b)
+                    if echo:
+                        self._echo.append(b)
+        except (socket.timeout, ConnectionError, OSError):
+            return None
+        return line.decode("utf-8", errors="replace")
+
+
 class TelnetHoneypot:
     """Fake telnet server recording credentials and commands."""
 
@@ -175,41 +304,22 @@ class TelnetHoneypot:
         self.connection_throttler = connection_throttler
         self._server_socket: socket.socket | None = None
         self._stop_event = threading.Event()
+        self.bound = threading.Event()
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     def run(self) -> None:
-        self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_socket.settimeout(1.0)
-
         try:
-            self._server_socket.bind(("0.0.0.0", self.port))
-            self._server_socket.listen(5)
-            logger.info("Telnet honeypot listening on port %d", self.port)
+            self._server_socket = bind_tcp(self.port)
         except OSError as exc:
             logger.error("Telnet honeypot could not bind port %d: %s", self.port, exc)
             return
-
-        while not self._stop_event.is_set():
-            try:
-                client, addr = self._server_socket.accept()
-                if self.connection_throttler and (
-                    self.connection_throttler.is_blocked(addr[0], "telnet")
-                    or not self.connection_throttler.track_connect(addr[0], "telnet")
-                ):
-                    client.close()
-                    continue
-                t = threading.Thread(target=self._handle_client, args=(client, addr), daemon=True)
-                t.start()
-            except socket.timeout:
-                continue
-            except OSError:
-                if not self._stop_event.is_set():
-                    logger.exception("Telnet accept error")
-                break
+        logger.info("Telnet honeypot listening on port %d", self.port)
+        self.bound.set()
+        accept_loop(self._server_socket, self._stop_event, "telnet",
+                    self.connection_throttler, self._handle_client)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -230,25 +340,34 @@ class TelnetHoneypot:
         ctx = self.app.app_context() if self.app else None
         if ctx:
             ctx.push()
+        deadline = Deadline()
+        stream = TelnetStream(client_sock, deadline)
         try:
-            client_sock.settimeout(120)
+            deadline.apply(client_sock)
 
             # IAC option negotiation (required for scanners to identify as telnet)
             client_sock.sendall(_IAC_NEGOTIATION)
 
-            # Drain any IAC responses the client sends back (DO/DONT/WILL/WONT)
-            self._drain_iac(client_sock)
+            # Give the client a moment to answer (DO/DONT/WILL/WONT); the
+            # replies -- and anything sent with them -- are parsed inline.
+            stream.drain_negotiation()
 
             # Banner
             client_sock.sendall(self.BANNER.encode())
 
             # Login
-            username = self._readline(client_sock, prompt="login: ")
-            password = self._readline(client_sock, prompt="Password: ", echo=False)
+            client_sock.sendall(b"login: ")
+            username = stream.readline()
+            if username is None:
+                return
+            client_sock.sendall(b"Password: ")
+            password = stream.readline(echo=False)
+            if password is None:
+                password = ""
 
             # Log credential attempt
             if self.event_processor:
-                self.event_processor.process_event({
+                safe_process_event(self.event_processor, {
                     "event_type": "authentication",
                     "protocol": "telnet",
                     "source_ip": addr[0],
@@ -269,13 +388,10 @@ class TelnetHoneypot:
 
             # Command loop
             while not self._stop_event.is_set():
-                try:
-                    command = self._readline(client_sock, prompt="")
-                except (socket.timeout, ConnectionResetError, BrokenPipeError):
-                    break
-
+                command = stream.readline()
                 if command is None:
                     break
+                deadline.apply(client_sock)
 
                 cmd = command.strip()
                 if not cmd:
@@ -285,7 +401,7 @@ class TelnetHoneypot:
                 cmd_time = datetime.now(timezone.utc)
 
                 if self.event_processor:
-                    self.event_processor.process_event({
+                    safe_process_event(self.event_processor, {
                         "event_type": "command",
                         "protocol": "telnet",
                         "source_ip": addr[0],
@@ -629,76 +745,3 @@ class TelnetHoneypot:
             return "curl: (7) Failed to connect: Connection refused", False
         return "", False  # tftp fails silently
 
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _drain_iac(sock: socket.socket) -> None:
-        """Consume any IAC responses the client sends after negotiation.
-
-        Reads with a short timeout so we don't block if the client sends
-        nothing (e.g. a scanner that just reads the banner).  IAC sequences
-        are 3 bytes each (IAC + verb + option).  Subnegotiation (IAC SB ...)
-        is consumed until IAC SE.
-        """
-        sock.settimeout(0.5)
-        try:
-            while True:
-                b = sock.recv(1)
-                if not b:
-                    break
-                if b[0] == 255:  # IAC
-                    verb = sock.recv(1)
-                    if not verb:
-                        break
-                    if verb[0] == 250:  # SB (subnegotiation)
-                        # Read until IAC SE (255, 240)
-                        while True:
-                            c = sock.recv(1)
-                            if not c:
-                                return
-                            if c[0] == 255:
-                                se = sock.recv(1)
-                                if not se or se[0] == 240:
-                                    break
-                    else:
-                        # WILL/WONT/DO/DONT + option byte
-                        sock.recv(1)
-                else:
-                    # Non-IAC data before login — ignore
-                    break
-        except (socket.timeout, OSError):
-            pass
-        finally:
-            sock.settimeout(120)
-
-    @staticmethod
-    def _readline(sock: socket.socket, prompt: str = "", echo: bool = True) -> str | None:
-        """Read a line from the socket, optionally sending a prompt first."""
-        if prompt:
-            sock.sendall(prompt.encode())
-
-        buf = b""
-        while True:
-            try:
-                data = sock.recv(1)
-            except (socket.timeout, ConnectionResetError, OSError):
-                return None
-            if not data:
-                return None
-
-            if data in (b"\r", b"\n"):
-                sock.sendall(b"\r\n")
-                break
-            elif data in (b"\x7f", b"\x08"):
-                if buf:
-                    buf = buf[:-1]
-                    if echo:
-                        sock.sendall(b"\x08 \x08")
-            else:
-                buf += data
-                if echo:
-                    sock.sendall(data)
-
-        return buf.decode("utf-8", errors="replace")
