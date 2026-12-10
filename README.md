@@ -161,8 +161,8 @@ All settings are configured via environment variables in `.env`. Copy `.env.exam
 | `ALERT_COOLDOWN_SECONDS` | `300` | Minimum seconds between repeated alerts |
 | `THROTTLE_EVENT_THRESHOLD` | `500` | Events from one IP on one protocol within the window before blocking new connections. Honeytoken and canary hits are always recorded |
 | `THROTTLE_BLOCK_SECONDS` | `3600` | Duration (seconds) to block an IP after threshold is exceeded |
-| `MAX_CONNECTIONS_PER_IP` | `5` | Max concurrent connections from a single IP before blocking |
-| `MAX_TOTAL_CONNECTIONS` | `50` | Max concurrent connections across all TCP honeypots. Reaching it records a `global_connection_limit` event |
+| `MAX_CONNECTIONS_PER_IP` | `20` | Max concurrent connections from a single IP. Extra connections are refused one by one; nothing is blocked |
+| `MAX_TOTAL_CONNECTIONS` | `200` | Max concurrent connections across all TCP honeypots. Reaching it records a `global_connection_limit` event |
 | `LOG_LEVEL` | `INFO` | Log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `SMTP_HOST` | *(empty)* | SMTP server for email alerts |
 | `SMTP_PORT` | `587` | SMTP server port |

@@ -50,11 +50,16 @@ _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # only paths that work at all.
 AUTH_ALLOWLIST = frozenset({
     "/health", "/api/auth/status", "/api/auth/setup",
-    "/api/auth/login", "/api/auth/logout",
+    "/api/auth/login", "/api/auth/login/2fa", "/api/auth/logout",
+    # Sensors authenticate with their own key (X-Sensor-Key), not a cookie.
+    "/api/sensors/ingest", "/api/sensors/heartbeat", "/api/sensors/sessions",
 })
 
 # Writes still allowed in read-only (demo) mode.
-READ_ONLY_ALLOWLIST = frozenset({"/api/auth/setup", "/api/auth/login", "/api/auth/logout"})
+READ_ONLY_ALLOWLIST = frozenset({
+    "/api/auth/setup", "/api/auth/login", "/api/auth/login/2fa", "/api/auth/logout",
+    "/api/sensors/ingest", "/api/sensors/heartbeat", "/api/sensors/sessions",
+})
 
 
 def _setting(application: Flask, name: str, default: str = "") -> str:
@@ -216,6 +221,11 @@ def create_app(config_class=Config, start_services: bool = True) -> Flask:
     from api.throttle import throttle_bp
     from api.perimeter import perimeter_bp
     from api.webhooks import webhooks_bp
+    from api.incidents import incidents_bp
+    from api.sensors import sensors_bp
+    from api.integrations import integrations_bp
+    from api.breadcrumbs import breadcrumbs_bp
+    from api.system import system_bp
 
     application.register_blueprint(events_bp)
     application.register_blueprint(sessions_bp)
@@ -230,6 +240,11 @@ def create_app(config_class=Config, start_services: bool = True) -> Flask:
     application.register_blueprint(throttle_bp)
     application.register_blueprint(perimeter_bp)
     application.register_blueprint(webhooks_bp)
+    application.register_blueprint(incidents_bp)
+    application.register_blueprint(sensors_bp)
+    application.register_blueprint(integrations_bp)
+    application.register_blueprint(breadcrumbs_bp)
+    application.register_blueprint(system_bp)
 
     # --- CORS, CSRF, auth and read-only guards ------------------------------
     _register_security(application)
@@ -306,6 +321,11 @@ def create_app(config_class=Config, start_services: bool = True) -> Flask:
         session_recorder.reap_stale_sessions(max_age_seconds=300)
         perimeter_service.sync_honeypot_ports()
         manager.start_all_enabled()
+        # Event forwarding (SIEM) and, in sensor mode, the link to central.
+        from services.forwarder import start_forwarding
+        from services.sensor_link import start_sensor_link
+        start_forwarding()
+        start_sensor_link()
 
     # --- Periodic maintenance ------------------------------------------------
     import threading
@@ -339,6 +359,9 @@ def create_app(config_class=Config, start_services: bool = True) -> Flask:
                 logger.warning("Maintenance cycle failed", exc_info=True)
 
     threading.Thread(target=_maintenance_loop, daemon=True, name="maintenance").start()
+
+    from services.backup import start_backup_scheduler
+    start_backup_scheduler(application)
 
     return application
 
@@ -394,12 +417,29 @@ def _run_migrations() -> None:
             conn.commit()
             logger.info("Migration: added last_activity column to sessions table")
 
+        # Detection / multi-sensor columns
+        for table, column, ddl in (
+            ("events", "is_internal", "BOOLEAN DEFAULT 0"),
+            ("events", "incident_id", "TEXT"),
+            ("events", "sensor_id", "TEXT"),
+            ("sessions", "sensor_id", "TEXT"),
+        ):
+            result = conn.execute(sqlalchemy.text(f"PRAGMA table_info({table})"))
+            if column not in {row[1] for row in result}:
+                conn.execute(sqlalchemy.text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+                conn.commit()
+                logger.info("Migration: added %s column to %s table", column, table)
+
         # Indexes that db.create_all() only creates on brand-new tables.
         # IF NOT EXISTS makes these no-ops on fresh installs.
         for index_sql in (
             "CREATE INDEX IF NOT EXISTS ix_events_session_id ON events (session_id)",
             "CREATE INDEX IF NOT EXISTS ix_sessions_start_time ON sessions (start_time)",
             "CREATE INDEX IF NOT EXISTS ix_ip_geo_cache_looked_up_at ON ip_geo_cache (looked_up_at)",
+            "CREATE INDEX IF NOT EXISTS ix_events_is_internal ON events (is_internal)",
+            "CREATE INDEX IF NOT EXISTS ix_events_incident_id ON events (incident_id)",
+            "CREATE INDEX IF NOT EXISTS ix_events_sensor_id ON events (sensor_id)",
+            "CREATE INDEX IF NOT EXISTS ix_sessions_sensor_id ON sessions (sensor_id)",
         ):
             conn.execute(sqlalchemy.text(index_sql))
         conn.commit()
@@ -409,7 +449,9 @@ def _seed_defaults() -> None:
     """Populate default honeypot configs and system settings if the tables
     are empty (first run)."""
 
-    # Default honeypots -- seed missing protocols into existing installs
+    # Default honeypots -- seed missing protocols into existing installs.
+    # Banners and versions are not seeded: they come from the device persona
+    # (PERSONA, services/persona.py); keys set in a honeypot's config override it.
     existing_protocols = {hp.protocol for hp in Honeypot.query.with_entities(Honeypot.protocol).all()}
     defaults = [
             {
@@ -417,71 +459,72 @@ def _seed_defaults() -> None:
                 "protocol": "ssh",
                 "port": Config.SSH_HONEYPOT_PORT,
                 "description": "Fake SSH server capturing credentials and commands",
-                "config": {"banner": "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6"},
+                "config": {},
             },
             {
                 "name": "HTTP Honeypot",
                 "protocol": "http",
                 "port": Config.HTTP_HONEYPOT_PORT,
                 "description": "Fake web server with login pages and directory listings",
-                "config": {"server_header": "Apache/2.4.52 (Ubuntu)"},
+                "config": {},
             },
             {
                 "name": "HTTPS Honeypot",
                 "protocol": "https",
                 "port": Config.HTTPS_HONEYPOT_PORT,
                 "description": "Fake HTTPS server with TLS and login pages",
-                "config": {"server_header": "Apache/2.4.52 (Ubuntu)"},
+                "config": {},
             },
             {
                 "name": "Telnet Honeypot",
                 "protocol": "telnet",
                 "port": Config.TELNET_HONEYPOT_PORT,
                 "description": "Fake telnet server capturing credentials and commands",
-                "config": {"banner": "Welcome to Gateway Management Console"},
+                "config": {},
             },
             {
                 "name": "FTP Honeypot",
                 "protocol": "ftp",
                 "port": Config.FTP_HONEYPOT_PORT,
                 "description": "Fake FTP server logging credentials and file access attempts",
-                "config": {"banner": "220 (vsFTPd 3.0.5)"},
+                "config": {},
             },
             {
                 "name": "MySQL Honeypot",
                 "protocol": "mysql",
                 "port": Config.MYSQL_HONEYPOT_PORT,
                 "description": "Fake MySQL server capturing authentication and queries",
-                "config": {"version_string": "5.7.38-log"},
+                "config": {},
             },
             {
                 "name": "PostgreSQL Honeypot",
                 "protocol": "postgresql",
                 "port": Config.POSTGRESQL_HONEYPOT_PORT,
                 "description": "Fake PostgreSQL server capturing authentication and queries",
-                "config": {"version_string": "14.5"},
+                "config": {},
             },
             {
                 "name": "DNS Honeypot",
                 "protocol": "dns",
                 "port": Config.DNS_HONEYPOT_PORT,
                 "description": "Fake DNS server logging reconnaissance and zone transfer attempts",
-                "config": {"domain": "corp.local", "version": "dnsmasq-2.90"},
+                "config": {},
             },
             {
                 "name": "SMB Honeypot",
                 "protocol": "smb",
                 "port": Config.SMB_HONEYPOT_PORT,
                 "description": "Fake SMB/CIFS file server capturing authentication and share access attempts",
-                "config": {"server_name": "FILESERVER", "domain": "WORKGROUP"},
+                "config": {},
             },
             {
                 "name": "RDP Honeypot",
                 "protocol": "rdp",
                 "port": Config.RDP_HONEYPOT_PORT,
                 "description": "Fake RDP server capturing connection and authentication attempts",
-                "config": {"server_name": "DESKTOP-HOS7890"},
+                "config": {},
             },
+            *_sensor_defaults(),
         ]
     new_honeypots = [hp for hp in defaults if hp["protocol"] not in existing_protocols]
     for hp_data in new_honeypots:
@@ -500,22 +543,67 @@ def _seed_defaults() -> None:
         db.session.commit()
         logger.info("Seeded %d default honeypots", len(new_honeypots))
 
-    # Backfill missing banner keys for protocols that were seeded with empty
-    # configs in older versions.
-    _banner_backfill: dict[str, dict[str, str]] = {
-        "ftp": {"banner": "220 (vsFTPd 3.0.5)"},
-        "telnet": {"banner": "Welcome to Gateway Management Console"},
-    }
-    for proto, patch in _banner_backfill.items():
-        hp = Honeypot.query.filter_by(protocol=proto).first()
-        if not hp:
-            continue
-        cfg = json.loads(hp.config) if isinstance(hp.config, str) else (hp.config or {})
-        if any(k in cfg for k in ("banner", "server_header", "version_string", "version")):
-            continue  # already has a banner key — don't overwrite
-        cfg.update(patch)
-        hp.config = json.dumps(cfg)
+    _reconcile_ports(defaults)
     db.session.commit()
+
+
+def _reconcile_ports(defaults: list[dict]) -> None:
+    """Apply explicitly set ``<PROTO>_HONEYPOT_PORT`` variables to existing
+    rows (seeding only covers new installs).  Needed, for example, when
+    docker-compose.host-sensor.yml moves the listeners to standard ports."""
+    import os
+
+    env_names = {d["protocol"]: f"{d['protocol'].upper()}_HONEYPOT_PORT" for d in defaults}
+    env_names["tripwire"] = "TRIPWIRE_TCP_PORTS"
+    wanted = {d["protocol"]: d["port"] for d in defaults
+              if os.environ.get(env_names[d["protocol"]], "").strip()}
+    if not wanted:
+        return
+    used = {hp.port: hp.protocol for hp in Honeypot.query.all()}
+    for protocol, port in wanted.items():
+        hp = Honeypot.query.filter_by(protocol=protocol).first()
+        if hp is None or hp.port == port:
+            continue
+        if used.get(port) not in (None, protocol):
+            logger.warning("Not moving %s honeypot to port %d: %s already uses it",
+                           protocol, port, used[port])
+            continue
+        logger.info("Moving %s honeypot from port %d to %d (from the environment)",
+                    protocol, hp.port, port)
+        used.pop(hp.port, None)
+        hp.port = port
+        used[port] = protocol
+
+
+def _sensor_defaults() -> list[dict]:
+    """Seed rows for the tripwire and ICMP sensors.
+
+    ``Honeypot.port`` is unique and required: the tripwire uses its first
+    internal TCP port (it listens on all of TRIPWIRE_TCP_PORTS/UDP_PORTS);
+    the ICMP sensor has no port and uses 0.
+    """
+    from services.protocols.tripwire_honeypot import parse_port_map
+
+    tcp = parse_port_map(Config.TRIPWIRE_TCP_PORTS)
+    tripwire_port = tcp[0][1] if tcp else 40135
+    return [
+        {
+            "name": "Tripwires",
+            "protocol": "tripwire",
+            "port": tripwire_port,
+            "description": "Silent listeners on unused ports (MSSQL, Redis, WinRM, SNMP...); "
+                           "any touch is logged",
+            "config": {},
+        },
+        {
+            "name": "ICMP / Ping Sweep Sensor",
+            "protocol": "icmp",
+            "port": 0,
+            "description": "Detects pings and ARP ping sweeps; needs host networking and "
+                           "NET_RAW (docker-compose.host-sensor.yml)",
+            "config": {},
+        },
+    ]
 
 
 # ---------------------------------------------------------------------------

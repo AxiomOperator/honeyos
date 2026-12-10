@@ -65,6 +65,22 @@ def _apply_event_filters(query):
     if end_date:
         query = query.filter(Event.timestamp <= parse_utc_datetime(end_date, "end_date"))
 
+    sensor_id = request.args.get("sensor_id")
+    if sensor_id:
+        # "local" = events captured by this instance itself
+        query = query.filter(Event.sensor_id.is_(None) if sensor_id == "local"
+                             else Event.sensor_id == sensor_id)
+
+    incident_id = request.args.get("incident_id")
+    if incident_id:
+        query = query.filter(Event.incident_id == incident_id)
+
+    is_internal = request.args.get("is_internal")
+    if is_internal not in (None, ""):
+        if is_internal.lower() not in ("true", "false", "1", "0"):
+            raise BadRequest("is_internal must be true or false")
+        query = query.filter(Event.is_internal.is_(is_internal.lower() in ("true", "1")))
+
     return query
 
 
@@ -82,6 +98,9 @@ def list_events():
         severity   (str)
         start_date (ISO-8601; offsets are converted to UTC)
         end_date   (ISO-8601)
+        sensor_id  (str; "local" = this instance)
+        incident_id (str)
+        is_internal (true|false)
     """
     try:
         page, per_page = parse_pagination(request.args)
@@ -115,7 +134,7 @@ def list_events():
 _EXPORT_HEADER = [
     "ID", "Timestamp", "Event Type", "Protocol", "Source IP",
     "Source Port", "Destination Port", "Severity", "Details",
-    "Session ID", "User Agent",
+    "Session ID", "User Agent", "Internal Source", "Incident ID", "Sensor ID",
 ]
 
 
@@ -173,6 +192,9 @@ def export_events():
                     e.details or "",
                     e.session_id or "",
                     e.user_agent or "",
+                    "true" if e.is_internal else "false",
+                    e.incident_id or "",
+                    e.sensor_id or "",
                 )])
             yield flush()
             last = batch[-1]

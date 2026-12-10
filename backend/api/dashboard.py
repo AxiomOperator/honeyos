@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, jsonify, request
 
-from models import DailyStat, Event, Honeypot, IPGeoCache, Session, db, _iso_utc
+from models import DailyStat, Event, Honeypot, Incident, IPGeoCache, Session, db, _iso_utc
 from services.event_processor import EventProcessor
 from services.retention import _fmt
 from utils.pagination import BadRequest, parse_int
@@ -25,7 +25,8 @@ def summary():
 
     Response:
         total_events, active_sessions, active_honeypots, threat_level,
-        top_attackers, protocol_breakdown, recent_events
+        top_attackers, protocol_breakdown, recent_events, open_incidents,
+        open_critical_incidents, internal_sources (distinct internal IPs in window)
     """
     try:
         hours = parse_int(request.args, "hours", 24)
@@ -46,6 +47,14 @@ def summary():
     connections_per_second = round((counts[1] or 0) / 60, 1)
     active_sessions = Session.query.filter_by(status="active").count()
     active_honeypots = Honeypot.query.filter_by(enabled=True).count()
+    open_incidents = Incident.query.filter_by(status="open").count()
+    open_critical_incidents = Incident.query.filter(
+        Incident.status == "open", Incident.severity == "critical").count()
+    internal_sources = (
+        db.session.query(db.func.count(db.distinct(Event.source_ip)))
+        .filter(Event.timestamp >= since, Event.is_internal.is_(True))
+        .scalar()
+    ) or 0
 
     # Top attackers (top 10 source IPs by event count)
     top_attackers_q = (
@@ -110,6 +119,9 @@ def summary():
         "total_events": total_events,
         "active_sessions": active_sessions,
         "active_honeypots": active_honeypots,
+        "open_incidents": open_incidents,
+        "open_critical_incidents": open_critical_incidents,
+        "internal_sources": internal_sources,
         "threat_level": threat_info,
         "top_attackers": top_attackers,
         "protocol_breakdown": protocol_breakdown,

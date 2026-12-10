@@ -58,6 +58,12 @@ class Event(db.Model):
     raw_payload = db.Column(db.Text)
     geolocation = db.Column(db.Text)  # stored as JSON text
     throttled = db.Column(db.Boolean, default=False, index=True)
+    # Source is on an internal network (RFC 1918, CGNAT, link-local, ULA or
+    # INTERNAL_NETWORKS): on a LAN any such contact is suspicious.
+    is_internal = db.Column(db.Boolean, default=False, index=True)
+    incident_id = db.Column(db.Text, nullable=True, index=True)
+    # Sensor that captured the event (central mode); NULL = this instance.
+    sensor_id = db.Column(db.Text, nullable=True, index=True)
     created_at = db.Column(db.DateTime, default=_utcnow)
     updated_at = db.Column(db.DateTime, default=_utcnow, onupdate=_utcnow)
 
@@ -78,6 +84,9 @@ class Event(db.Model):
             "user_agent": self.user_agent,
             "raw_payload": self.raw_payload,
             "geolocation": _json_col_to_python(self.geolocation),
+            "is_internal": bool(self.is_internal),
+            "incident_id": self.incident_id,
+            "sensor_id": self.sensor_id,
             "created_at": _iso_utc(self.created_at),
             "updated_at": _iso_utc(self.updated_at),
         }
@@ -105,6 +114,7 @@ class Session(db.Model):
     file_transfers = db.Column(db.Text)  # JSON
     status = db.Column(db.String(16), default="active", index=True)
     threat_intel = db.Column(db.Text)  # JSON
+    sensor_id = db.Column(db.Text, nullable=True, index=True)
 
     def to_summary_dict(self) -> dict:
         """Session metadata without the (potentially large) recording blobs.
@@ -121,6 +131,7 @@ class Session(db.Model):
             "duration_seconds": self.duration_seconds,
             "commands_count": self.commands_count,
             "status": self.status,
+            "sensor_id": self.sensor_id,
         }
 
     def to_dict(self) -> dict:
@@ -440,4 +451,123 @@ class DailyStat(db.Model):
             "top_source_ips": _json_col_to_python(self.top_source_ips),
             "top_usernames": _json_col_to_python(self.top_usernames),
             "top_passwords": _json_col_to_python(self.top_passwords),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Incident -- events from one source grouped into one attack
+# ---------------------------------------------------------------------------
+
+INCIDENT_STATUSES = ("open", "acknowledged", "closed")
+SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+class Incident(db.Model):
+    __tablename__ = "incidents"
+
+    id = db.Column(db.Text, primary_key=True)
+    source_ip = db.Column(db.String(45), nullable=False, index=True)
+    sensor_id = db.Column(db.Text, nullable=True, index=True)
+    status = db.Column(db.String(16), default="open", nullable=False, index=True)
+    severity = db.Column(db.String(16), default="medium", nullable=False, index=True)
+    first_seen = db.Column(db.DateTime, default=_utcnow, nullable=False)
+    last_seen = db.Column(db.DateTime, default=_utcnow, nullable=False, index=True)
+    event_count = db.Column(db.Integer, default=0, nullable=False)
+    protocols = db.Column(db.Text)  # JSON list
+    summary = db.Column(db.Text)
+    notes = db.Column(db.Text)
+    is_internal = db.Column(db.Boolean, default=False)
+    # Highest severity a notification has been sent for (escalation tracking).
+    alerted_severity = db.Column(db.String(16), nullable=True)
+    acknowledged_at = db.Column(db.DateTime, nullable=True)
+    acknowledged_by = db.Column(db.String(128), nullable=True)
+    created_at = db.Column(db.DateTime, default=_utcnow)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "source_ip": self.source_ip,
+            "sensor_id": self.sensor_id,
+            "status": self.status,
+            "severity": self.severity,
+            "first_seen": _iso_utc(self.first_seen),
+            "last_seen": _iso_utc(self.last_seen),
+            "event_count": self.event_count or 0,
+            "protocols": _json_col_to_python(self.protocols) or [],
+            "summary": self.summary,
+            "notes": self.notes,
+            "is_internal": bool(self.is_internal),
+            "acknowledged_at": _iso_utc(self.acknowledged_at),
+            "acknowledged_by": self.acknowledged_by,
+        }
+
+
+db.Index("ix_incidents_lookup", Incident.sensor_id, Incident.source_ip, Incident.last_seen)
+
+
+# ---------------------------------------------------------------------------
+# InternalContact -- when each internal source was first seen / alerted
+# ---------------------------------------------------------------------------
+
+class InternalContact(db.Model):
+    __tablename__ = "internal_contacts"
+
+    # "<sensor_id or 'local'>|<ip>": the same private address at two sites
+    # is two different hosts.
+    key = db.Column(db.String(200), primary_key=True)
+    source_ip = db.Column(db.String(45), nullable=False, index=True)
+    sensor_id = db.Column(db.Text, nullable=True)
+    first_seen = db.Column(db.DateTime, default=_utcnow, nullable=False)
+    last_seen = db.Column(db.DateTime, default=_utcnow, nullable=False)
+    last_alerted_at = db.Column(db.DateTime, nullable=True)
+
+    def to_dict(self) -> dict:
+        return {
+            "source_ip": self.source_ip,
+            "sensor_id": self.sensor_id,
+            "first_seen": _iso_utc(self.first_seen),
+            "last_seen": _iso_utc(self.last_seen),
+            "last_alerted_at": _iso_utc(self.last_alerted_at),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Sensor -- a remote HoneyOS instance reporting to this (central) one
+# ---------------------------------------------------------------------------
+
+class Sensor(db.Model):
+    __tablename__ = "sensors"
+
+    id = db.Column(db.Text, primary_key=True)
+    name = db.Column(db.String(128), nullable=False)
+    key_hash = db.Column(db.String(64), unique=True, nullable=False)
+    created_at = db.Column(db.DateTime, default=_utcnow)
+    last_seen = db.Column(db.DateTime, nullable=True)
+    last_ip = db.Column(db.String(45), nullable=True)
+    hostname = db.Column(db.String(255), nullable=True)
+    version = db.Column(db.String(64), nullable=True)
+    event_count = db.Column(db.Integer, default=0, nullable=False)
+    stats = db.Column(db.Text)  # JSON from the last heartbeat
+    revoked = db.Column(db.Boolean, default=False, nullable=False)
+
+    def to_dict(self, online_after: datetime | None = None) -> dict:
+        last_seen = self.last_seen
+        if last_seen is not None and last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=timezone.utc)
+        online = bool(
+            not self.revoked and last_seen is not None
+            and online_after is not None and last_seen >= online_after
+        )
+        return {
+            "id": self.id,
+            "name": self.name,
+            "created_at": _iso_utc(self.created_at),
+            "last_seen": _iso_utc(self.last_seen),
+            "last_ip": self.last_ip,
+            "hostname": self.hostname,
+            "version": self.version,
+            "event_count": self.event_count or 0,
+            "stats": _json_col_to_python(self.stats),
+            "revoked": bool(self.revoked),
+            "online": online,
         }

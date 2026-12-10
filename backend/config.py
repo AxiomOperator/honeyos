@@ -82,8 +82,8 @@ class Config:
     # --- Connection Throttling ---
     THROTTLE_EVENT_THRESHOLD = int(os.getenv("THROTTLE_EVENT_THRESHOLD", "500"))
     THROTTLE_BLOCK_SECONDS = int(os.getenv("THROTTLE_BLOCK_SECONDS", "3600"))
-    MAX_CONNECTIONS_PER_IP = int(os.getenv("MAX_CONNECTIONS_PER_IP", "5"))
-    MAX_TOTAL_CONNECTIONS = int(os.getenv("MAX_TOTAL_CONNECTIONS", "50"))
+    MAX_CONNECTIONS_PER_IP = int(os.getenv("MAX_CONNECTIONS_PER_IP", "20"))
+    MAX_TOTAL_CONNECTIONS = int(os.getenv("MAX_TOTAL_CONNECTIONS", "200"))
     # Max seconds a honeypot connection handler may run before forced close
     HONEYPOT_CONNECTION_TIMEOUT = int(os.getenv("HONEYPOT_CONNECTION_TIMEOUT", "30"))
 
@@ -152,6 +152,51 @@ class Config:
         "rdp": RDP_EXTERNAL_PORT,
     }
 
+    # --- Deception / personas / tripwires ---
+    # Device persona every honeypot imitates (services/persona.py lists them).
+    PERSONA = os.getenv("PERSONA", "ubuntu-server").strip().lower()
+    # When a login is accepted: after_n (on attempt N, random between the
+    # min and max for each connection), wordlist (only common passwords),
+    # always, or never.  Every attempt is recorded whatever the policy.
+    SSH_AUTH_POLICY = os.getenv("SSH_AUTH_POLICY", "after_n").strip().lower()
+    SSH_AUTH_MIN_ATTEMPTS = int(os.getenv("SSH_AUTH_MIN_ATTEMPTS", "2"))
+    SSH_AUTH_MAX_ATTEMPTS = int(os.getenv("SSH_AUTH_MAX_ATTEMPTS", "4"))
+    # Telnet and FTP use the same policy unless set separately.
+    TELNET_AUTH_POLICY = os.getenv("TELNET_AUTH_POLICY", "").strip().lower() or SSH_AUTH_POLICY
+    FTP_AUTH_POLICY = os.getenv("FTP_AUTH_POLICY", "").strip().lower() or SSH_AUTH_POLICY
+    # Tripwires: "external:internal" pairs (or a bare port for both), as
+    # published in docker-compose.yml.  Anything touching them is logged.
+    TRIPWIRE_TCP_PORTS = os.getenv(
+        "TRIPWIRE_TCP_PORTS",
+        "135:40135,139:40139,1433:41433,1521:41521,2375:42375,5900:45900,"
+        "5985:45985,6379:46379,8888:48888,9200:49200,11211:41211,27017:47017",
+    )
+    TRIPWIRE_UDP_PORTS = os.getenv("TRIPWIRE_UDP_PORTS", "161:40161,1900:41900,5060:45060")
+    TRIPWIRE_ENABLED = os.getenv("TRIPWIRE_ENABLED", "true").lower() in ("true", "1", "yes")
+    # One source touching this many distinct honeypot/tripwire ports within
+    # the window is reported once as a port scan.
+    PORTSCAN_THRESHOLD = int(os.getenv("PORTSCAN_THRESHOLD", "3"))
+    PORTSCAN_WINDOW_SECONDS = int(os.getenv("PORTSCAN_WINDOW_SECONDS", "60"))
+    # ICMP / ARP sensor: needs host networking and NET_RAW
+    # (docker-compose.host-sensor.yml), so it is off by default.
+    ICMP_SENSOR_ENABLED = os.getenv("ICMP_SENSOR_ENABLED", "false").lower() in ("true", "1", "yes")
+    # A source sending ARP who-has for this many distinct addresses within
+    # the window is reported as a ping sweep.
+    PING_SWEEP_THRESHOLD = int(os.getenv("PING_SWEEP_THRESHOLD", "20"))
+    PING_SWEEP_WINDOW_SECONDS = int(os.getenv("PING_SWEEP_WINDOW_SECONDS", "10"))
+    # Sources never reported as sweeping (e.g. the router), comma-separated.
+    PING_SWEEP_IGNORE = os.getenv("PING_SWEEP_IGNORE", "")
+    # RDP Network Level Authentication (CredSSP): "fallback" uses it only
+    # for clients that offer nothing else (NLA-only clients yield a
+    # NetNTLMv2 hash); "prefer" uses it whenever offered (only hashes, never
+    # passwords); "off" never.  Without NLA, clients send the password itself.
+    RDP_NLA_MODE = os.getenv("RDP_NLA_MODE", "fallback").strip().lower()
+
+    HONEYPOT_ENABLED = {**HONEYPOT_ENABLED,
+                        "tripwire": TRIPWIRE_ENABLED,
+                        "icmp": ICMP_SENSOR_ENABLED}
+    # --- end deception / personas / tripwires ---
+
     # --- Frontend ---
     FRONTEND_PORT = int(os.getenv("FRONTEND_PORT", "7777"))
 
@@ -167,3 +212,72 @@ class Config:
     # --- Perimeter / Censys ---
     CENSYS_API_TOKEN = os.getenv("CENSYS_API_TOKEN", "")
     PUBLIC_IP = os.getenv("PUBLIC_IP", "")
+
+    # --- Detection / integrations / sensors ---
+    # Any contact from an internal address (RFC 1918, CGNAT, link-local, ULA,
+    # plus INTERNAL_NETWORKS) raises a critical "first internal contact" alert,
+    # repeated at most once per INTERNAL_CONTACT_REALERT_HOURS per address.
+    INTERNAL_CONTACT_ALERTS = os.getenv("INTERNAL_CONTACT_ALERTS", "true").lower() in ("true", "1", "yes")
+    INTERNAL_CONTACT_REALERT_HOURS = float(os.getenv("INTERNAL_CONTACT_REALERT_HOURS", "24"))
+    # Extra CIDRs to treat as internal, and addresses/CIDRs never treated as
+    # internal (e.g. a vulnerability scanner or monitoring host). Comma-separated.
+    INTERNAL_NETWORKS = os.getenv("INTERNAL_NETWORKS", "")
+    INTERNAL_IGNORE = os.getenv("INTERNAL_IGNORE", "")
+    # Inside Docker, traffic from the host itself arrives from the bridge
+    # gateway; ignore it so the host's own probes don't raise alerts.
+    INTERNAL_IGNORE_DOCKER_GATEWAY = os.getenv("INTERNAL_IGNORE_DOCKER_GATEWAY", "true").lower() in ("true", "1", "yes")
+
+    # Events from one source are grouped into an incident while they keep
+    # arriving less than INCIDENT_GAP_MINUTES apart.
+    INCIDENT_GAP_MINUTES = int(os.getenv("INCIDENT_GAP_MINUTES", "30"))
+    # One notification per new incident and per escalation, sent to every
+    # enabled alert channel (a channel opts out with conditions
+    # {"builtin_notifications": false}).
+    INCIDENT_ALERTS = os.getenv("INCIDENT_ALERTS", "true").lower() in ("true", "1", "yes")
+    INCIDENT_ALERT_MIN_SEVERITY = os.getenv("INCIDENT_ALERT_MIN_SEVERITY", "low").lower()
+    # Cap on built-in notifications (internal contact + incidents) per minute,
+    # so a flood of spoofed sources cannot spam every channel.
+    BUILTIN_ALERTS_PER_MINUTE = int(os.getenv("BUILTIN_ALERTS_PER_MINUTE", "30"))
+
+    # Event forwarding to a SIEM / log pipeline (also editable in the
+    # dashboard; values saved there override these).
+    FORWARD_SYSLOG_HOST = os.getenv("FORWARD_SYSLOG_HOST", "")
+    FORWARD_SYSLOG_PORT = int(os.getenv("FORWARD_SYSLOG_PORT", "514"))
+    FORWARD_SYSLOG_PROTO = os.getenv("FORWARD_SYSLOG_PROTO", "udp").lower()      # udp | tcp | tls
+    FORWARD_SYSLOG_FORMAT = os.getenv("FORWARD_SYSLOG_FORMAT", "rfc5424").lower()  # rfc5424 | cef
+    FORWARD_SYSLOG_FACILITY = int(os.getenv("FORWARD_SYSLOG_FACILITY", "16"))  # 16 = local0
+    FORWARD_SYSLOG_TLS_VERIFY = os.getenv("FORWARD_SYSLOG_TLS_VERIFY", "true").lower() in ("true", "1", "yes")
+    FORWARD_SYSLOG_CA_CERT = os.getenv("FORWARD_SYSLOG_CA_CERT", "")
+    FORWARD_HTTP_URL = os.getenv("FORWARD_HTTP_URL", "")
+    # JSON object of extra request headers, e.g. {"Authorization": "Splunk <token>"}
+    FORWARD_HTTP_HEADERS = os.getenv("FORWARD_HTTP_HEADERS", "")
+    FORWARD_HTTP_VERIFY = os.getenv("FORWARD_HTTP_VERIFY", "true").lower() in ("true", "1", "yes")
+    FORWARD_QUEUE_SIZE = int(os.getenv("FORWARD_QUEUE_SIZE", "10000"))
+    FORWARD_BATCH_SIZE = int(os.getenv("FORWARD_BATCH_SIZE", "100"))
+
+    # Multi-sensor: standalone (default), sensor (send every event to a
+    # central instance) or central (accept events from sensors).
+    SENSOR_MODE = os.getenv("SENSOR_MODE", "standalone").lower()
+    SENSOR_NAME = os.getenv("SENSOR_NAME", "")
+    CENTRAL_URL = os.getenv("CENTRAL_URL", "")
+    SENSOR_KEY = os.getenv("SENSOR_KEY", "")
+    CENTRAL_CA_CERT = os.getenv("CENTRAL_CA_CERT", "")
+    CENTRAL_INSECURE_SKIP_VERIFY = os.getenv("CENTRAL_INSECURE_SKIP_VERIFY", "false").lower() in ("true", "1", "yes")
+    SENSOR_HEARTBEAT_SECONDS = int(os.getenv("SENSOR_HEARTBEAT_SECONDS", "60"))
+    SENSOR_QUEUE_SIZE = int(os.getenv("SENSOR_QUEUE_SIZE", "10000"))
+    SENSOR_BATCH_SIZE = int(os.getenv("SENSOR_BATCH_SIZE", "200"))
+    # Central side: per-sensor request budget for /api/sensors/ingest.
+    SENSOR_INGEST_MAX_REQUESTS_PER_MINUTE = int(os.getenv("SENSOR_INGEST_MAX_REQUESTS_PER_MINUTE", "120"))
+
+    # --- Platform: 2FA / backups / breadcrumbs ---
+    # Scheduled SQLite backups (gzip) in BACKUP_DIR (default: "backups" next
+    # to the database, /data/backups in Docker).  0 hours disables them;
+    # BACKUP_KEEP scheduled backups are kept (manual ones are never pruned).
+    BACKUP_INTERVAL_HOURS = float(os.getenv("BACKUP_INTERVAL_HOURS", "24"))
+    BACKUP_KEEP = int(os.getenv("BACKUP_KEEP", "7"))
+    BACKUP_DIR = os.getenv("BACKUP_DIR", "")
+    # Address breadcrumbs (lure files) point at.  Empty = the address you
+    # reach the dashboard on.  Set it when that differs from the address the
+    # rest of the network sees.
+    BREADCRUMB_HOST = os.getenv("BREADCRUMB_HOST", "")
+    # --- end platform ---

@@ -153,7 +153,7 @@ DELETE_CHUNK_SIZE = 500
 
 
 def _batched_delete(table: str, where_sql: str, params: dict,
-                    batch_size: int) -> int:
+                    batch_size: int, pk: str = "id") -> int:
     """Delete matching rows in batches of ``batch_size``, committing as it
     goes so progress survives interruption.  Returns rows deleted.
 
@@ -164,8 +164,8 @@ def _batched_delete(table: str, where_sql: str, params: dict,
     when it ends up matching nothing.  A SELECT is a read, which WAL mode lets
     run alongside writers, and the deletes by id that follow are short.
     """
-    select = text(f"SELECT id FROM {table} WHERE {where_sql} LIMIT :_batch")
-    delete = text(f"DELETE FROM {table} WHERE id IN :_ids").bindparams(
+    select = text(f"SELECT {pk} FROM {table} WHERE {where_sql} LIMIT :_batch")
+    delete = text(f"DELETE FROM {table} WHERE {pk} IN :_ids").bindparams(
         bindparam("_ids", expanding=True)
     )
     total = 0
@@ -237,6 +237,31 @@ def enforce_retention(retention_days: int,
         "sessions", "status != 'active' AND start_time < :cutoff",
         {"cutoff": cutoff_str}, batch_size,
     )
+
+    # Incidents: only acknowledged/closed ones.  An open incident nobody has
+    # looked at is never deleted silently, however old.
+    deleted_incidents = _batched_delete(
+        "incidents", "status != 'open' AND last_seen < :cutoff",
+        {"cutoff": cutoff_str}, batch_size,
+    )
+    # Internal-contact memory: a host not seen for the whole retention period
+    # counts as a first contact again if it comes back.
+    deleted_contacts = _batched_delete(
+        "internal_contacts", "last_seen < :cutoff",
+        {"cutoff": cutoff_str}, batch_size, pk="key",
+    )
+    # Revoked sensors, once none of their events are left.
+    deleted_sensors = _batched_delete(
+        "sensors",
+        "revoked = 1 AND COALESCE(last_seen, created_at) < :cutoff "
+        "AND NOT EXISTS (SELECT 1 FROM events e WHERE e.sensor_id = sensors.id)",
+        {"cutoff": cutoff_str}, batch_size,
+    )
+    if deleted_incidents or deleted_contacts or deleted_sensors:
+        logger.info(
+            "Retention: pruned %d closed incidents, %d internal contacts, "
+            "%d revoked sensors", deleted_incidents, deleted_contacts, deleted_sensors,
+        )
 
     # Keep the GeoIP cache bounded; stale entries are re-fetched on demand.
     from services.geoip import prune_cache

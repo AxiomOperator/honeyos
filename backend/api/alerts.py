@@ -14,17 +14,32 @@ from urllib.parse import urlsplit, urlunsplit
 from flask import Blueprint, current_app, jsonify, request
 
 from models import Alert, Event, db
-from services.alert_service import AlertService
+from services.alert_service import ALERT_TYPES, AlertService
 from utils.helpers import generate_id
 
 alerts_bp = Blueprint("alerts", __name__)
 
 MASK = "•" * 8  # ••••••••
 
-# Config keys whose whole value is a secret.
+# Config keys whose whole value is a secret.  An ntfy topic is one too:
+# anyone who knows it can read (and post to) the channel.
 SECRET_KEYS = frozenset({
     "smtp_password", "password", "secret", "token", "api_key", "webhook_url",
+    "topic", "user_key", "app_token", "access_token",
 })
+
+# Config fields per channel type, for the dashboard's form.
+CHANNEL_FIELDS = {
+    "email": {"required": ["to_addresses"],
+              "optional": ["smtp_host", "smtp_port", "smtp_username", "smtp_password",
+                           "smtp_use_tls", "from_address"]},
+    "webhook": {"required": ["url"], "optional": ["headers"]},
+    "slack": {"required": ["webhook_url"], "optional": []},
+    "ntfy": {"required": ["topic"], "optional": ["server", "token", "priority"]},
+    "teams": {"required": ["webhook_url"], "optional": []},
+    "discord": {"required": ["webhook_url"], "optional": ["username"]},
+    "pushover": {"required": ["user_key", "app_token"], "optional": ["device", "sound", "priority"]},
+}
 
 
 def _mask_url(url: str) -> str:
@@ -107,6 +122,26 @@ def _stored_config(alert: Alert) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+@alerts_bp.route("/api/alerts/channels", methods=["GET"])
+def list_channel_types():
+    """Supported channel types with their config fields and secret keys."""
+    return jsonify({
+        "types": [
+            {"type": t, **CHANNEL_FIELDS[t],
+             "secret_fields": sorted(k for k in CHANNEL_FIELDS[t]["required"] + CHANNEL_FIELDS[t]["optional"]
+                                     if k in SECRET_KEYS)}
+            for t in ALERT_TYPES
+        ],
+        "builtin_notifications": ["internal_contact", "incident_opened", "incident_escalated"],
+    })
+
+
+def _bad_type(alert_type):
+    return jsonify({
+        "error": f"alert_type must be one of: {', '.join(ALERT_TYPES)}",
+    }), 400
+
+
 @alerts_bp.route("/api/alerts", methods=["GET"])
 def list_alerts():
     """List all alert rules (secrets masked)."""
@@ -128,6 +163,8 @@ def create_alert():
     config = data.get("config", {})
     if not isinstance(config, dict):
         return jsonify({"error": "config must be an object"}), 400
+    if data["alert_type"] not in ALERT_TYPES:
+        return _bad_type(data["alert_type"])
 
     alert = Alert(
         id=generate_id(),
@@ -160,6 +197,8 @@ def update_alert(alert_id: str):
     if "enabled" in data:
         alert.enabled = bool(data["enabled"])
     if "alert_type" in data:
+        if data["alert_type"] not in ALERT_TYPES:
+            return _bad_type(data["alert_type"])
         alert.alert_type = data["alert_type"]
     if "config" in data:
         if not isinstance(data["config"], dict):

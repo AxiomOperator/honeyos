@@ -246,3 +246,71 @@ class TestAggregateDay:
         assert stat.total_events == 1
         assert stat.unique_source_ips == 1
         assert json.loads(stat.top_source_ips) == [{"ip": "10.9.9.9", "count": 1}]
+
+
+class TestRetentionOfDetectionTables:
+    """Incidents, internal-contact memory and revoked sensors are pruned too."""
+
+    def _incident(self, last_seen, status):
+        from models import Incident
+        inc = Incident(id=generate_id(), source_ip="10.0.0.9", status=status,
+                       severity="high", first_seen=last_seen, last_seen=last_seen)
+        db.session.add(inc)
+        return inc
+
+    def test_prunes_old_closed_incidents_but_never_open_ones(self):
+        from models import Incident
+        now = _naive_utc_now()
+        old = now - timedelta(days=30)
+        self._incident(old, "closed")
+        self._incident(old, "acknowledged")
+        old_open = self._incident(old, "open")
+        recent_closed = self._incident(now, "closed")
+        db.session.commit()
+
+        enforce_retention(retention_days=7)
+
+        assert {i.id for i in Incident.query.all()} == {old_open.id, recent_closed.id}
+
+    def test_prunes_stale_internal_contacts(self):
+        from models import InternalContact
+        now = _naive_utc_now()
+        db.session.add(InternalContact(key="local|10.0.0.1", source_ip="10.0.0.1",
+                                       first_seen=now - timedelta(days=40),
+                                       last_seen=now - timedelta(days=30)))
+        db.session.add(InternalContact(key="local|10.0.0.2", source_ip="10.0.0.2",
+                                       first_seen=now - timedelta(days=40),
+                                       last_seen=now))
+        db.session.commit()
+
+        enforce_retention(retention_days=7)
+
+        assert [c.key for c in InternalContact.query.all()] == ["local|10.0.0.2"]
+
+    def test_prunes_revoked_sensors_only_without_events(self):
+        from models import Sensor
+        now = _naive_utc_now()
+        old = now - timedelta(days=30)
+
+        def sensor(name, revoked, last_seen):
+            s = Sensor(id=generate_id(), name=name, key_hash=generate_id(),
+                       created_at=old, last_seen=last_seen, revoked=revoked)
+            db.session.add(s)
+            return s
+
+        gone = sensor("gone", True, old)
+        with_events = sensor("has-events", True, old)
+        active = sensor("active", False, old)
+        recent_revoked = sensor("recent", True, now)
+        ev = _add_event(now)
+        ev.sensor_id = with_events.id
+        db.session.commit()
+        gone_id = gone.id
+        kept = {with_events.id, active.id, recent_revoked.id}
+
+        enforce_retention(retention_days=7)
+        db.session.expunge_all()
+
+        remaining = {s.id for s in Sensor.query.all()}
+        assert gone_id not in remaining
+        assert remaining == kept

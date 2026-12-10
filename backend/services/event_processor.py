@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from config import Config
 from models import DailyStat, Event, Honeypot, Session, db
-from services import deception
+from services import deception, forwarder, incidents
 from services.geoip import GeoIPService
 from utils.helpers import generate_id, sanitize_input
 
@@ -27,7 +27,7 @@ class EventProcessor:
     # Public API
     # -----------------------------------------------------------------
 
-    def process_event(self, event_data: dict) -> Event | None:
+    def process_event(self, event_data: dict, *, sensor_id: str | None = None) -> Event | None:
         """
         Validate, enrich, persist an event and fire alert checks.
 
@@ -36,6 +36,10 @@ class EventProcessor:
         event_data : dict
             Raw event payload (must include at least event_type, protocol,
             source_ip, and destination_port).
+        sensor_id : str | None
+            Set for events received from a remote sensor (central mode).
+            They skip the local throttle, honeypot counters and session
+            correlation, which describe this instance only.
 
         Returns
         -------
@@ -67,7 +71,7 @@ class EventProcessor:
         # evidence.  Still count them in daily stats so volume is tracked.
         # Honeytoken and canary hits are always persisted and alerted on.
         always_keep = honeytoken or event_data.get("event_type") == "canarytoken_triggered"
-        if self.connection_throttler and not always_keep:
+        if self.connection_throttler and not always_keep and sensor_id is None:
             ip = event_data.get("source_ip", "")
             protocol = event_data.get("protocol", "")
             if ip and protocol and self.connection_throttler.is_blocked(ip, protocol):
@@ -88,43 +92,70 @@ class EventProcessor:
             user_agent=event_data.get("user_agent"),
             raw_payload=event_data.get("raw_payload"),
             geolocation=json.dumps(event_data.get("geolocation")) if event_data.get("geolocation") else None,
+            sensor_id=sensor_id,
         )
+        event.is_internal = incidents.is_internal(event.source_ip)
 
-        # GeoIP enrichment
+        # GeoIP enrichment: cache only on this thread; a miss is looked up in
+        # the background (queued after the commit below, so the worker's
+        # back-fill finds the stored row).
+        geo_pending = False
         if Config.GEOIP_ENABLED and not event.geolocation:
             try:
-                geo = self.geoip_service.lookup(event.source_ip)
-                if geo:
+                geo = self.geoip_service.lookup_cached(event.source_ip)
+                if isinstance(geo, dict):
                     event.geolocation = json.dumps(geo)
+                else:
+                    geo_pending = True
             except Exception:
                 db.session.rollback()
                 logger.exception("GeoIP lookup failed for %s", event.source_ip)
 
-        # Try to correlate with an existing session
-        if not event.session_id:
+        # Try to correlate with an existing session (local events only)
+        if not event.session_id and sensor_id is None:
             session = self.correlate_session(event)
             if session:
                 event.session_id = session.id
 
-        try:
-            db.session.add(event)
+        # Group into an incident and record internal contact in the same
+        # transaction as the event, under a per-source lock so concurrent
+        # threads neither open duplicate incidents nor double-notify.
+        change = None
+        contact = None
+        with incidents.lock_for(sensor_id, event.source_ip):
+            try:
+                db.session.add(event)
+                try:
+                    change = incidents.attach_event(event, is_internal_source=event.is_internal)
+                    if event.is_internal:
+                        contact = incidents.record_internal_contact(
+                            sensor_id, event.source_ip, event.timestamp)
+                except Exception:
+                    # Incident bookkeeping must never cost the event itself:
+                    # drop whatever it half-built and store the event alone.
+                    logger.exception("Incident tracking failed for event %s", event.id)
+                    db.session.rollback()
+                    event.incident_id = None
+                    db.session.add(event)
+                    change = contact = None
 
-            # Update honeypot interaction stats with a single UPDATE so
-            # concurrent handler threads cannot lose increments.
-            db.session.execute(
-                db.update(Honeypot)
-                .where(Honeypot.protocol == event.protocol)
-                .values(
-                    total_interactions=db.func.coalesce(Honeypot.total_interactions, 0) + 1,
-                    last_activity=event.timestamp,
-                )
-                .execution_options(synchronize_session=False)
-            )
-            db.session.commit()
-        except Exception:
-            db.session.rollback()
-            logger.exception("Failed to persist event %s", event.id)
-            raise
+                if sensor_id is None:
+                    # Update honeypot interaction stats with a single UPDATE so
+                    # concurrent handler threads cannot lose increments.
+                    db.session.execute(
+                        db.update(Honeypot)
+                        .where(Honeypot.protocol == event.protocol)
+                        .values(
+                            total_interactions=db.func.coalesce(Honeypot.total_interactions, 0) + 1,
+                            last_activity=event.timestamp,
+                        )
+                        .execution_options(synchronize_session=False)
+                    )
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                logger.exception("Failed to persist event %s", event.id)
+                raise
 
         # Increment real-time daily stats
         self._increment_daily_stat(
@@ -134,7 +165,7 @@ class EventProcessor:
         )
 
         # Record for connection throttling (after successful commit)
-        if self.connection_throttler:
+        if self.connection_throttler and sensor_id is None:
             self.connection_throttler.record_event(event.source_ip, event.protocol)
 
         logger.info(
@@ -152,8 +183,46 @@ class EventProcessor:
                 self.alert_service.check_conditions(event)
             except Exception:
                 logger.exception("Alert check failed for event %s", event.id)
+            self._send_builtin_notifications(event, change, contact)
+
+        # Hand the stored event to forwarding outputs / the sensor link.
+        if forwarder.has_sinks():
+            try:
+                forwarder.publish(event.to_dict())
+            except Exception:
+                logger.exception("Publishing event %s failed", event.id)
+
+        if geo_pending:
+            try:
+                self.geoip_service.enqueue(event.source_ip)
+            except Exception:
+                logger.exception("Could not queue GeoIP lookup for %s", event.source_ip)
 
         return event
+
+    def _send_builtin_notifications(self, event: Event, change, contact) -> None:
+        """First-internal-contact and incident notifications.
+
+        Both were claimed inside the event's transaction, so exactly one
+        thread gets here for each.  When one event both opens an incident
+        and is a first internal contact, a single (internal contact)
+        notification covers both.
+        """
+        notify = getattr(self.alert_service, "notify", None)
+        if notify is None:
+            return
+        try:
+            sent_contact = False
+            if contact is not None and contact.alert_due:
+                notify(incidents.internal_contact_notification(event, change, contact))
+                sent_contact = True
+            if change is not None and change.notify:
+                # The contact alert already announces a brand-new incident;
+                # an escalation is news either way.
+                if not (sent_contact and change.notify == "incident_opened"):
+                    notify(incidents.incident_notification(change, event))
+        except Exception:
+            logger.exception("Built-in notification failed for event %s", event.id)
 
     # -----------------------------------------------------------------
     # Session correlation

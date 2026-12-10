@@ -52,6 +52,37 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# Callbacks run with ``Session.to_dict()`` after a session is completed
+# (ended by its handler or reaped).  Used by sensor mode to send finished
+# recordings to the central instance.  A failing sink never affects recording.
+_session_sinks: list = []
+
+
+def register_session_sink(callback) -> None:
+    if callback not in _session_sinks:
+        _session_sinks.append(callback)
+
+
+def unregister_session_sink(callback) -> None:
+    if callback in _session_sinks:
+        _session_sinks.remove(callback)
+
+
+def _notify_session_ended(session: Session) -> None:
+    if not _session_sinks:
+        return
+    try:
+        data = session.to_dict()
+    except Exception:
+        logger.exception("Could not serialise session %s for sinks", session.id)
+        return
+    for callback in list(_session_sinks):
+        try:
+            callback(data)
+        except Exception:
+            logger.exception("Session sink failed")
+
+
 def _aware(dt: datetime | None) -> datetime | None:
     if dt is not None and dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
@@ -228,6 +259,7 @@ class SessionRecorder:
             logger.warning("Session %s: %d recording entries dropped at caps",
                            session_id, state.dropped)
         logger.info("Session %s ended  duration=%.1fs", session_id, session.duration_seconds)
+        _notify_session_ended(session)
         return session
 
     # ------------------------------------------------------------------
@@ -251,12 +283,14 @@ class SessionRecorder:
         ).all()
 
         count = 0
+        completed: list[Session] = []
         for session in stale:
             if session.id in live:
                 continue
             if (session.commands_count or 0) == 0:
                 db.session.delete(session)
             else:
+                completed.append(session)
                 start = _aware(session.start_time)
                 end = _aware(session.last_activity) or start or cutoff
                 session.status = "completed"
@@ -273,6 +307,8 @@ class SessionRecorder:
                 logger.exception("Failed to reap stale sessions")
                 return 0
             logger.info("Reaped %d stale active sessions (idle > %ds)", count, max_age_seconds)
+            for session in completed:
+                _notify_session_ended(session)
 
         return count
 
