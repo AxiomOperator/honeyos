@@ -348,8 +348,13 @@ class TestConcurrentInteractionCount:
     @staticmethod
     def _run(app, threading):
         with app.app_context():
-            db.session.add(Honeypot(id=generate_id(), name="SSH", protocol="ssh",
-                                    port=2222, total_interactions=0))
+            # create_app seeds the default honeypots; reuse the SSH row if present.
+            hp = Honeypot.query.filter_by(protocol="ssh").first()
+            if hp is None:
+                db.session.add(Honeypot(id=generate_id(), name="SSH", protocol="ssh",
+                                        port=2222, total_interactions=0))
+            else:
+                hp.total_interactions = 0
             db.session.commit()
 
         processor = EventProcessor()
