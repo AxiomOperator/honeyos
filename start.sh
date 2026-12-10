@@ -15,8 +15,12 @@ APP_USER=honeyos
 if [ "$(id -u)" = "0" ]; then
     mkdir -p /data/certs
     find /data \! -user "$APP_USER" -exec chown "$APP_USER:$APP_USER" {} + 2>/dev/null || true
+    # No --bounding-set here: dropping it needs CAP_SETPCAP, which compose
+    # drops, and the container then crash-loops.  It isn't needed: switching
+    # to a non-root uid clears every effective and permitted capability, and
+    # no-new-privileges stops them being regained.
     exec setpriv --reuid="$APP_USER" --regid="$APP_USER" --init-groups \
-        --inh-caps=-all --bounding-set=-all "$0" "$@"
+        --inh-caps=-all "$0" "$@"
 fi
 
 # ── Generate Caddyfile based on TLS config ───────────────────────────

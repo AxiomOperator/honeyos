@@ -159,6 +159,25 @@ echo ""
 echo "Starting HoneyOS..."
 docker compose up -d --build
 
+# Don't report success until the container says it is healthy: a container
+# that crash-loops still counts as "started" for `docker compose up -d`.
+echo "Waiting for HoneyOS to become healthy (first start on a Pi can take a few minutes)..."
+status=""
+for _ in $(seq 1 60); do
+    status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' honeyos 2>/dev/null || true)
+    [ "$status" = "healthy" ] && break
+    sleep 5
+done
+if [ "$status" != "healthy" ]; then
+    echo ""
+    echo "ERROR: HoneyOS did not become healthy (status: ${status:-unknown})." >&2
+    echo "Last log lines:" >&2
+    docker logs --tail 30 honeyos >&2 || true
+    echo "" >&2
+    echo "More: cd ${INSTALL_DIR} && docker compose logs -f" >&2
+    exit 1
+fi
+
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 TOKEN=$(grep '^SETUP_TOKEN=' .env | tail -n 1 | cut -d= -f2- || true)
 
