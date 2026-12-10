@@ -23,6 +23,10 @@ if [ "$(id -u)" = "0" ]; then
         --inh-caps=-all "$0" "$@"
 fi
 
+# setpriv keeps root's environment, so HOME still points at /root, which
+# this user can't write (gunicorn's control socket lives under $HOME).
+export HOME=/tmp
+
 # ── Generate Caddyfile based on TLS config ───────────────────────────
 TLS_CERT="${TLS_CERT:-internal}"
 TLS_KEY="${TLS_KEY:-}"
