@@ -113,7 +113,7 @@ write_env() {
     info "Generating .env configuration"
     cat > .env <<EOF
 # HoneyOS Configuration
-# All options: https://github.com/honey-os/honeyos/blob/main/.env.example
+# All options: https://github.com/AxiomOperator/honeyos/blob/main/.env.example
 FLASK_ENV=production
 SECRET_KEY=${secret}
 DEBUG=false

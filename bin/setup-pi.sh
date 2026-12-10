@@ -1,7 +1,7 @@
 #!/bin/bash
 # HoneyOS Raspberry Pi Setup Script
 # Run this on a fresh Raspberry Pi OS Lite installation
-# Usage: curl -sSL https://raw.githubusercontent.com/honey-os/honeyos/main/bin/setup-pi.sh | sudo bash
+# Usage: curl -sSL https://raw.githubusercontent.com/AxiomOperator/honeyos/main/bin/setup-pi.sh | sudo bash
 #
 # Environment overrides:
 #   HONEYOS_DIR=/opt/honeyos   where to check out HoneyOS
@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-REPO_URL="https://github.com/honey-os/honeyos.git"
+REPO_URL="https://github.com/AxiomOperator/honeyos.git"
 INSTALL_DIR="${HONEYOS_DIR:-/opt/honeyos}"
 
 echo "============================================"
