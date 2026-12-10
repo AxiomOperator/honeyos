@@ -43,9 +43,14 @@ FROM python:3.15-slim-trixie
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --from=caddy /usr/bin/caddy /usr/local/bin/caddy
 
+# The official caddy binary carries a cap_net_bind_service file capability
+# (for ports 80/443).  Under no-new-privileges with that capability dropped,
+# the kernel refuses to exec it ("Operation not permitted"); Caddy only binds
+# 7777/7778 here, so remove it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     openssl libstdc++6 libatomic1 \
     && rm -rf /var/lib/apt/lists/* \
+    && python3 -c "import os; p='/usr/local/bin/caddy'; 'security.capability' in os.listxattr(p) and os.removexattr(p, 'security.capability')" \
     && node --version \
     && caddy version
 
