@@ -40,7 +40,19 @@ Open `https://localhost:7777` in your browser (accept the self-signed certificat
 curl -sSL https://raw.githubusercontent.com/honey-os/honeyos/main/bin/setup-pi.sh | sudo bash
 ```
 
-Access at `https://honeyos.local:7777` after setup completes (accept the self-signed certificate warning).
+Access at `https://<pi-address>:7777` after setup completes (accept the self-signed certificate warning). The script keeps the Pi's hostname unless you set `HONEYOS_HOSTNAME`; pick something believable such as `nas01`, not `honeyos`.
+
+### First-run setup
+
+The dashboard and API refuse every request until an admin password is set. To set one you need the one-time **setup token**, which only someone with access to the host can read:
+
+```bash
+docker compose logs honeyos | grep "setup token"   # or: make setup-token
+```
+
+Enter it with your new password on the setup screen. You can also choose the token yourself with `SETUP_TOKEN` in `.env`. It stops working once the password is set.
+
+The dashboard (7777) and API (7778) listen on every interface by default so a headless box can be managed from another machine. Attackers on the same network can reach them too, so where you can, set `DASHBOARD_BIND` in `.env` to a management interface address or `127.0.0.1`.
 
 ## Architecture
 
@@ -103,6 +115,9 @@ All settings are configured via environment variables in `.env`. Copy `.env.exam
 | `DEBUG` | `false` | Enable Flask debug mode |
 | `READ_ONLY` | `false` | Lock dashboard to read-only mode. Login/logout still works; manage honeypots via `*_HONEYPOT_ENABLED` env vars instead |
 | `READ_ONLY_PASSWORD` | *(empty)* | When `READ_ONLY` is true, display this password on the login screen so visitors can log in |
+| `SETUP_TOKEN` | *(random, printed to the log)* | One-time token required to create the admin password |
+| `DASHBOARD_BIND` | `0.0.0.0` | Host address ports 7777/7778 are published on. Use a management address or `127.0.0.1` to hide the dashboard from the LAN |
+| `CORS_ORIGINS` | *(empty)* | Extra origins allowed to call the API, comma-separated. The dashboard's own origin is always allowed |
 | `DATABASE_URL` | `sqlite:///honeyos.db` | SQLAlchemy database URI |
 | `BIND_HOST` | `0.0.0.0` | Address the backend binds to |
 | `API_PORT` | `7778` | Backend API port |
@@ -141,11 +156,13 @@ All settings are configured via environment variables in `.env`. Copy `.env.exam
 | `CENSYS_API_TOKEN` | *(empty)* | Censys API personal access token for perimeter monitoring |
 | `PUBLIC_IP` | *(empty)* | Override public IP detection (auto-detected if empty) |
 | `GEOIP_ENABLED` | `true` | Enable GeoIP lookups via ip-api.com (free, no key needed) |
-| `RETENTION_DAYS` | `90` | Days to retain event data |
+| `GEOIP_API_URL` | ip-api.com free endpoint (HTTP) | Lookup URL with an `{ip}` placeholder. The free tier is HTTP only, so attacker IPs are sent in clear; set an HTTPS endpoint (e.g. a paid ip-api key) to avoid that |
+| `RETENTION_DAYS` | `7` | Days to retain event data |
 | `ALERT_COOLDOWN_SECONDS` | `300` | Minimum seconds between repeated alerts |
-| `THROTTLE_EVENT_THRESHOLD` | `5000` | Events from one IP on one protocol before blocking new connections |
+| `THROTTLE_EVENT_THRESHOLD` | `500` | Events from one IP on one protocol within the window before blocking new connections. Honeytoken and canary hits are always recorded |
 | `THROTTLE_BLOCK_SECONDS` | `3600` | Duration (seconds) to block an IP after threshold is exceeded |
-| `MAX_CONNECTIONS_PER_IP` | `100` | Max concurrent connections from a single IP before blocking |
+| `MAX_CONNECTIONS_PER_IP` | `5` | Max concurrent connections from a single IP before blocking |
+| `MAX_TOTAL_CONNECTIONS` | `50` | Max concurrent connections across all TCP honeypots. Reaching it records a `global_connection_limit` event |
 | `LOG_LEVEL` | `INFO` | Log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `SMTP_HOST` | *(empty)* | SMTP server for email alerts |
 | `SMTP_PORT` | `587` | SMTP server port |
@@ -154,7 +171,6 @@ All settings are configured via environment variables in `.env`. Copy `.env.exam
 | `SMTP_USE_TLS` | `true` | Use TLS for SMTP |
 | `SMTP_FROM_ADDRESS` | `honeyos@localhost` | From address for alert emails |
 | `SLACK_WEBHOOK_URL` | *(empty)* | Slack incoming webhook URL for alerts |
-| `WEBHOOK_URL` | *(empty)* | Generic webhook URL for alerts (receives JSON POST) |
 | `WEBHOOK_ENABLED` | `true` | Run the inbound canarytokens.org webhook listener |
 | `WEBHOOK_PORT` | `7779` | Port for the canarytokens webhook listener (separate from the API and all honeypots) |
 | `WEBHOOK_PUBLIC_URL` | *(empty)* | Public URL canarytokens.org should POST to. Set when a proxy fronts the host; otherwise derived from `host:WEBHOOK_PORT` |
@@ -163,7 +179,8 @@ All settings are configured via environment variables in `.env`. Copy `.env.exam
 | `SESSION_TIMEOUT_HOURS` | `168` | Hours before admin session expires (default 7 days) |
 | `FRONTEND_PORT` | `7777` | Port the web dashboard listens on |
 | `API_URL` | *(auto-detected)* | Backend API URL the browser uses. Runtime — no rebuild needed. Only set if the default `https://<hostname>:7778` doesn't work |
-| `TLS_CERT` | `internal` | TLS certificate: `internal` (self-signed), a file path, or a domain for Let's Encrypt |
+| `TLS_CERT` | `internal` | Dashboard TLS certificate: `internal` (self-signed), `off`, or a certificate file path |
+| `TLS_CERT_CN` | `localhost` | Common name for the self-signed certificates used by the dashboard and the HTTPS/FTP/RDP honeypots |
 | `TLS_KEY` | *(empty)* | TLS private key file path (used with custom certs only) |
 | `FTP_PASV_ADDRESS` | *(empty)* | IP to advertise in FTP PASV responses (set to host/public IP in Docker) |
 
@@ -256,16 +273,6 @@ TLS_KEY=/data/certs/honeyos.key
 
 Restart HoneyOS to apply: `docker compose up -d`
 
-### Automatic Let's Encrypt
-
-If your server has a public domain and ports 80/443 available for ACME challenges, set:
-
-```
-TLS_CERT=honeyos.example.com
-```
-
-Caddy will automatically provision and renew a certificate.
-
 ### Plain HTTP (no TLS)
 
 To disable TLS entirely, set in `.env`:
@@ -276,7 +283,7 @@ TLS_CERT=off
 
 ### Development Mode
 
-`make dev` bypasses Caddy entirely and serves plain HTTP on ports 7777/7778 directly.
+`make dev` bypasses Caddy entirely and serves plain HTTP on ports 7777/7778, published on `127.0.0.1` only.
 
 ## Censys Integration (Optional)
 

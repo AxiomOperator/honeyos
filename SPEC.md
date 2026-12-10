@@ -19,19 +19,19 @@ HoneyOS is an open-source, zero-cost alternative to commercial honeypot applianc
 - **Fully local**: No cloud dependency, no external accounts required
 
 ### Deployment Formats
-- **Raspberry Pi Image**: Flash-and-run .img file accessible at http://honeyos.local
+- **Raspberry Pi**: `bin/setup-pi.sh` installs Docker and runs the arm64 image; dashboard at https://<pi-address>:7777 (no flashable .img yet)
 - **Docker Image**: Single `docker compose up -d` command for any Linux host
 
 ## Technical Architecture
 
 ### Core Stack
-- **Backend**: Python 3.11+ with Flask
+- **Backend**: Python 3.15 with Flask
 - **Database**: SQLite (with SQLAlchemy ORM)
-- **Frontend**: Next.js 14+ with React 18+
+- **Frontend**: Next.js 16 with React 19
 - **Styling**: Tailwind CSS with modern design system
 - **State Management**: Zustand
-- **Authentication**: None (local deployment only)
-- **Runtime**: Node.js 20 LTS
+- **Authentication**: single admin password, created on first run with a one-time setup token from the backend log
+- **Runtime**: Node.js 26
 
 ### Infrastructure
 - **Deployment**: Kubernetes + Docker
@@ -447,44 +447,7 @@ Body: Configuration backup for restoration
 
 ### Environment Variables
 
-```bash
-# Application
-FLASK_ENV=production
-SECRET_KEY=your-secret-key-here
-DEBUG=false
-
-# Database
-DATABASE_URL=sqlite:///honeyos.db
-USE_PGBOUNCER=false
-
-# Network Configuration
-NETWORK_INTERFACE=eth0
-DEFAULT_HONEYPOT_IP=192.168.1.100
-PORT_RANGE_START=2000
-PORT_RANGE_END=9999
-
-# Alert Configuration
-SMTP_HOST=smtp.gmail.com
-SMTP_PORT=587
-SMTP_USERNAME=alerts@honeyos.io
-SMTP_PASSWORD=your-smtp-password
-SMTP_FROM_EMAIL=HoneyOS Alerts <alerts@honeyos.io>
-
-# External Services (Optional)
-SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
-WEBHOOK_URL=https://your-webhook-endpoint.com/alerts
-GEOLOCATION_API_KEY=your-geolocation-api-key
-
-# Security
-SESSION_TIMEOUT_HOURS=24
-MAX_EVENTS_PER_IP_PER_MINUTE=100
-ENABLE_IP_BLOCKING=true
-
-# Monitoring
-LOG_LEVEL=INFO
-METRICS_ENABLED=true
-RETENTION_DAYS=365
-```
+Every setting, with its default, is documented in `.env.example` and the README's environment variable table. `backend/config.py` is the source of truth for defaults.
 
 ## Deployment Instructions
 
@@ -528,8 +491,8 @@ kubectl apply -f k8s/production/
 ## Development Best Practices
 
 ### Required Conventions
-- **Latest Versions**: Use current stable releases (Node.js 20 LTS, Python 3.11+, React 18+)
-- **Database**: SQLAlchemy for all operations, migration-based schema
+- **Latest Versions**: Use current stable releases (Node.js 26, Python 3.15, React 19), with exact pins
+- **Database**: SQLAlchemy for all operations; schema from the models, upgrades in `_run_migrations` (`backend/app.py`)
 - **Docker**: Production and development configurations with health checks
 - **Documentation**: Comprehensive README.md and technical CLAUDE.md
 - **CI/CD**: GitHub Actions with parallel builds and GHCR registry
