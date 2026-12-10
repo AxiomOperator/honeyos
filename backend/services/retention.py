@@ -54,8 +54,9 @@ def aggregate_day(target_date) -> None:
     # Also discover protocols from events (in case real-time missed any)
     protocols = [
         row[0] for row in
-        db.session.query(db.distinct(Event.protocol))
+        db.session.query(Event.protocol)
         .filter(Event.timestamp >= day_start, Event.timestamp < day_end)
+        .distinct()
         .all()
         if row[0]
     ]

@@ -21,7 +21,7 @@ class TestProcessEvent:
                 "severity": "high",
             })
             assert event.id is not None
-            assert Event.query.get(event.id) is not None
+            assert db.session.get(Event, event.id) is not None
 
     def test_event_fields(self, app):
         with app.app_context():

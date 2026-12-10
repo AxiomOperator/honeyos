@@ -1,5 +1,14 @@
 -- HoneyOS Initial Schema Migration
 -- Created: 2024-01-01
+--
+-- HISTORICAL REFERENCE ONLY -- NOT APPLIED AND NOT KEPT UP TO DATE.
+-- Nothing reads this file.  The live schema is defined by the SQLAlchemy
+-- models in backend/models/__init__.py (created by db.create_all()) and
+-- upgraded in place by _run_migrations() in backend/app.py.  This file
+-- predates later columns and tables (e.g. sessions.threat_intel and
+-- sessions.last_activity, events.throttled, daily_stats, throttle_blocks)
+-- and its seed ids, ports and retention defaults differ from the code.
+-- See database/migrations/README.md.
 
 -- Events table - Security Events
 CREATE TABLE IF NOT EXISTS events (
