@@ -8,7 +8,11 @@ const SECRET_CONFIG_KEYS = new Set([
   'api_key',
   'auth_token',
   'headers',
-  'webhook_url', // a Slack incoming-webhook URL is itself the credential
+  'webhook_url', // a Slack/Teams/Discord webhook URL is itself the credential
+  'topic', // anyone who knows an ntfy topic can read it
+  'user_key',
+  'app_token',
+  'access_token',
 ]);
 
 export const MASK = '••••••';

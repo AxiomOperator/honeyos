@@ -22,6 +22,24 @@ import { getAllAttackers } from '@/lib/api';
 import { PROTOCOLS } from '@/lib/constants';
 import { csvDocument, downloadCsv } from '@/lib/csv';
 import clsx from 'clsx';
+import SensorFilter from '@/components/shared/SensorFilter';
+
+/** Labelled sensor select for the filter grid; hidden unless in central mode. */
+function SensorFilterField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const id = useId();
+  const sensors = useStore((s) => s.sensors);
+  const fetchSensors = useStore((s) => s.fetchSensors);
+  useEffect(() => {
+    if (!sensors) void fetchSensors();
+  }, [sensors, fetchSensors]);
+  if (sensors?.mode !== 'central' && !value) return null;
+  return (
+    <div>
+      <label htmlFor={id} className="label-text">Sensor</label>
+      <SensorFilter id={id} value={value} onChange={onChange} className="select-field w-full" />
+    </div>
+  );
+}
 
 export default function AttackersPage() {
   const {
@@ -54,6 +72,7 @@ export default function AttackersPage() {
   const filterProtocol = getParam('protocol');
   const filterSearch = getParam('search');
   const filterSortBy = getParam('sort_by') || 'last_seen';
+  const filterSensor = getParam('sensor_id');
   // The box updates instantly; the URL (and the fetch) follows after 300ms.
   const [searchInput, setSearchInput] = useDebouncedUrlParam('search', 300);
 
@@ -65,9 +84,10 @@ export default function AttackersPage() {
         protocol: filterProtocol || undefined,
         search: filterSearch || undefined,
         sort_by: filterSortBy,
+        sensor_id: filterSensor || undefined,
       });
     },
-    [fetchAttackers, filterProtocol, filterSearch, filterSortBy]
+    [fetchAttackers, filterProtocol, filterSearch, filterSortBy, filterSensor]
   );
 
   useEffect(() => {
@@ -82,7 +102,7 @@ export default function AttackersPage() {
     clearParams();
   };
 
-  const hasActiveFilters = filterProtocol || filterSearch;
+  const hasActiveFilters = filterProtocol || filterSearch || filterSensor;
 
   // Exports every attacker matching the filters, not just the visible page.
   const handleExport = async () => {
@@ -93,6 +113,7 @@ export default function AttackersPage() {
         protocol: filterProtocol || undefined,
         search: filterSearch || undefined,
         sort_by: filterSortBy,
+        sensor_id: filterSensor || undefined,
       });
       const csv = csvDocument([
         ['IP Address', 'Event Count', 'First Seen', 'Last Seen', 'Protocols', 'Country', 'City', 'Organization', 'ISP'],
@@ -214,6 +235,7 @@ export default function AttackersPage() {
                 <option value="blocked">Blocked First</option>
               </select>
             </div>
+            <SensorFilterField value={filterSensor} onChange={(v) => handleFilterChange('sensor_id', v)} />
           </div>
         </div>
       )}

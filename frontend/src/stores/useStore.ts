@@ -13,7 +13,14 @@ import {
   type PerimeterStatus,
   type DeclaredPort,
   type CensysSnapshot,
+  type Incident,
+  type IncidentParams,
+  type Breadcrumb,
+  type SensorsResponse,
   getEvents,
+  getIncidents,
+  getBreadcrumbs,
+  getSensors,
   getSessions,
   getHoneypots,
   getAlerts,
@@ -153,6 +160,31 @@ interface HoneyStore {
   fetchPerimeterStatus: () => Promise<void>;
   fetchDeclaredPorts: () => Promise<void>;
   fetchCensysSnapshot: () => Promise<void>;
+
+  // Incidents
+  incidents: Incident[];
+  incidentsTotal: number;
+  incidentsPage: number;
+  incidentsPages: number;
+  incidentsLoading: boolean;
+  incidentsError: string | null;
+  fetchIncidents: (params?: IncidentParams) => Promise<void>;
+  /** Open incidents, for the nav badge; null until first loaded. */
+  openIncidentCount: number | null;
+  fetchOpenIncidentCount: () => Promise<void>;
+
+  // Breadcrumbs
+  breadcrumbs: Breadcrumb[];
+  breadcrumbsDefaultHost: string;
+  breadcrumbsLoading: boolean;
+  breadcrumbsError: string | null;
+  fetchBreadcrumbs: () => Promise<void>;
+
+  // Sensors
+  sensors: SensorsResponse | null;
+  sensorsLoading: boolean;
+  sensorsError: string | null;
+  fetchSensors: () => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -436,6 +468,91 @@ export const useStore = create<HoneyStore>((set, get) => ({
     } catch {
       if (!isCurrent()) return;
       set({ censysLoading: false });
+    }
+  },
+
+  // Incidents
+  incidents: [],
+  incidentsTotal: 0,
+  incidentsPage: 1,
+  incidentsPages: 1,
+  incidentsLoading: false,
+  incidentsError: null,
+  fetchIncidents: async (params = {}) => {
+    const isCurrent = beginRequest('incidents');
+    set({ incidentsLoading: true, incidentsError: null });
+    try {
+      const data = await getIncidents(params);
+      if (!isCurrent()) return;
+      set({
+        incidents: data.items || [],
+        incidentsTotal: data.total || 0,
+        incidentsPage: data.page || 1,
+        incidentsPages: data.pages || 1,
+        incidentsLoading: false,
+      });
+    } catch (err) {
+      if (!isCurrent()) return;
+      set({
+        incidentsLoading: false,
+        incidentsError: errorMessage(err, 'Failed to fetch incidents'),
+      });
+    }
+  },
+  openIncidentCount: null,
+  fetchOpenIncidentCount: async () => {
+    const isCurrent = beginRequest('openIncidentCount');
+    try {
+      const data = await getIncidents({ status: 'open', per_page: 1 });
+      if (!isCurrent()) return;
+      set({ openIncidentCount: data.total || 0 });
+    } catch {
+      // The badge is a convenience; the incidents page reports errors.
+    }
+  },
+
+  // Breadcrumbs
+  breadcrumbs: [],
+  breadcrumbsDefaultHost: '',
+  breadcrumbsLoading: false,
+  breadcrumbsError: null,
+  fetchBreadcrumbs: async () => {
+    const isCurrent = beginRequest('breadcrumbs');
+    set({ breadcrumbsLoading: true, breadcrumbsError: null });
+    try {
+      const data = await getBreadcrumbs();
+      if (!isCurrent()) return;
+      set({
+        breadcrumbs: data.breadcrumbs || [],
+        breadcrumbsDefaultHost: data.default_host || '',
+        breadcrumbsLoading: false,
+      });
+    } catch (err) {
+      if (!isCurrent()) return;
+      set({
+        breadcrumbsLoading: false,
+        breadcrumbsError: errorMessage(err, 'Failed to fetch breadcrumbs'),
+      });
+    }
+  },
+
+  // Sensors
+  sensors: null,
+  sensorsLoading: false,
+  sensorsError: null,
+  fetchSensors: async () => {
+    const isCurrent = beginRequest('sensors');
+    set({ sensorsLoading: true, sensorsError: null });
+    try {
+      const data = await getSensors();
+      if (!isCurrent()) return;
+      set({ sensors: data, sensorsLoading: false });
+    } catch (err) {
+      if (!isCurrent()) return;
+      set({
+        sensorsLoading: false,
+        sensorsError: errorMessage(err, 'Failed to fetch sensors'),
+      });
     }
   },
 }));

@@ -21,6 +21,9 @@ const protocolConfig: Record<string, { bg: string; text: string }> = {
   dns: { bg: 'bg-teal-500/15 border-teal-500/30', text: 'text-teal-400' },
   smtp: { bg: 'bg-pink-500/15 border-pink-500/30', text: 'text-pink-400' },
   canary: { bg: 'bg-yellow-500/15 border-yellow-500/30', text: 'text-yellow-400' },
+  tripwire: { bg: 'bg-amber-500/15 border-amber-500/30', text: 'text-amber-400' },
+  scan: { bg: 'bg-red-500/15 border-red-500/30', text: 'text-red-400' },
+  icmp: { bg: 'bg-lime-500/15 border-lime-500/30', text: 'text-lime-400' },
 };
 
 const defaultConfig = { bg: 'bg-gray-500/15 border-gray-500/30', text: 'text-gray-400' };

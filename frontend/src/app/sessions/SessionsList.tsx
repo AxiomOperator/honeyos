@@ -13,6 +13,7 @@ import { useStore } from '@/stores/useStore';
 import ProtocolBadge from '@/components/ui/ProtocolBadge';
 import { formatDuration, formatRelativeTime } from '@/utils/formatters';
 import { useUrlFilters } from '@/utils/useUrlFilters';
+import SensorFilter from '@/components/shared/SensorFilter';
 import { PROTOCOLS } from '@/lib/constants';
 import clsx from 'clsx';
 
@@ -59,6 +60,14 @@ export default function SessionsList({ pathProtocol }: SessionsListProps) {
       fetchSessions: s.fetchSessions,
     }))
   );
+  const sensors = useStore((s) => s.sensors);
+  const fetchSensors = useStore((s) => s.fetchSensors);
+  const hasSensorSessions = sessions.some((x) => x.sensor_id);
+  useEffect(() => {
+    // Names for sessions recorded by remote sensors.
+    if (hasSensorSessions) void fetchSensors();
+  }, [hasSensorSessions, fetchSensors]);
+  const sensorNames = new Map((sensors?.items ?? []).map((x) => [x.id, x.name]));
 
   const router = useRouter();
   const { getParam, setParam } = useUrlFilters();
@@ -66,6 +75,7 @@ export default function SessionsList({ pathProtocol }: SessionsListProps) {
   // Path-based protocol takes precedence over query param
   const filterProtocol = pathProtocol || getParam('protocol');
   const filterStatus = getParam('status');
+  const filterSensor = getParam('sensor_id');
 
   const loadSessions = useCallback(
     (page: number = 1) => {
@@ -74,9 +84,10 @@ export default function SessionsList({ pathProtocol }: SessionsListProps) {
         per_page: 20,
         protocol: filterProtocol || undefined,
         status: filterStatus || undefined,
+        sensor_id: filterSensor || undefined,
       });
     },
-    [fetchSessions, filterProtocol, filterStatus]
+    [fetchSessions, filterProtocol, filterStatus, filterSensor]
   );
 
   useEffect(() => {
@@ -138,6 +149,7 @@ export default function SessionsList({ pathProtocol }: SessionsListProps) {
           <option value="completed">Completed</option>
           <option value="terminated">Terminated</option>
         </select>
+        <SensorFilter value={filterSensor} onChange={(v) => setParam('sensor_id', v)} />
         {sessionsLoading && (
           <div className="inline-block w-4 h-4 border-2 border-amber-500/30 border-t-amber-500 rounded-full animate-spin" />
         )}
@@ -183,6 +195,11 @@ export default function SessionsList({ pathProtocol }: SessionsListProps) {
                           {session.source_ip}
                         </span>
                         <ProtocolBadge protocol={session.protocol} />
+                        {session.sensor_id && (
+                          <span className="text-xs text-gray-500">
+                            via {sensorNames.get(session.sensor_id) ?? session.sensor_id}
+                          </span>
+                        )}
                         <span
                           className={clsx(
                             'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium border',

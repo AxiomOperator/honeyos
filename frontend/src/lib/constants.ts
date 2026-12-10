@@ -16,6 +16,12 @@ export const EVENT_TYPES = [
   'dns_query',
   'dns_zone_transfer',
   'canarytoken_triggered',
+  'ftp_bounce_attempt',
+  'tripwire',
+  'port_scan',
+  'icmp_probe',
+  'ping_sweep',
+  'global_connection_limit',
 ] as const;
 
 export const PROTOCOLS = [
@@ -31,8 +37,13 @@ export const PROTOCOLS = [
   'dns',
 ] as const;
 
-/** Protocols that appear on events: the honeypots plus canary-token triggers. */
-export const EVENT_PROTOCOLS = [...PROTOCOLS, 'canary'] as const;
+/**
+ * Protocols that appear on events: the honeypots, canary-token triggers,
+ * tripwire listeners, the scan detector and the ICMP sensor.
+ */
+export const EVENT_PROTOCOLS = [...PROTOCOLS, 'canary', 'tripwire', 'scan', 'icmp'] as const;
+
+export const INCIDENT_STATUSES = ['open', 'acknowledged', 'closed'] as const;
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'] as const;
 

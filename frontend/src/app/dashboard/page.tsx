@@ -10,6 +10,9 @@ import {
   Server,
   AlertTriangle,
   RefreshCw,
+  ShieldAlert,
+  Siren,
+  Network,
 } from 'lucide-react';
 import {
   AreaChart,
@@ -202,6 +205,47 @@ export default function DashboardPage() {
               </span>
             }
             iconColor="text-red-500"
+            className="cursor-pointer hover:border-amber-500/30"
+          />
+        </Link>
+      </div>
+
+      {/* Incidents */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <Link href="/incidents?status=open" aria-label={`Open incidents: ${formatNumber(summary?.open_incidents)}`}>
+          <MetricsCard
+            icon={ShieldAlert}
+            label="Open Incidents"
+            value={formatNumber(summary?.open_incidents)}
+            iconColor="text-orange-500"
+            className="cursor-pointer hover:border-amber-500/30"
+          />
+        </Link>
+        <Link
+          href="/incidents?status=open&severity=critical"
+          aria-label={`Open critical incidents: ${formatNumber(summary?.open_critical_incidents)}`}
+        >
+          <MetricsCard
+            icon={Siren}
+            label="Open Critical"
+            value={
+              <span className={summary?.open_critical_incidents ? 'text-red-400' : undefined}>
+                {formatNumber(summary?.open_critical_incidents)}
+              </span>
+            }
+            iconColor="text-red-500"
+            className="cursor-pointer hover:border-amber-500/30"
+          />
+        </Link>
+        <Link
+          href="/events?is_internal=true"
+          aria-label={`Internal sources in the last ${timelineHours}h: ${formatNumber(summary?.internal_sources)}`}
+        >
+          <MetricsCard
+            icon={Network}
+            label="Internal Sources"
+            value={formatNumber(summary?.internal_sources)}
+            iconColor="text-fuchsia-400"
             className="cursor-pointer hover:border-amber-500/30"
           />
         </Link>

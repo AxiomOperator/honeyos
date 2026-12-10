@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useId, useState } from 'react';
 import Image from 'next/image';
-import { getAuthStatus, authSetup, authLogin } from '@/lib/api';
+import { getAuthStatus, authSetup, authLogin, authLogin2fa, AuthError } from '@/lib/api';
 import { useStore } from '@/stores/useStore';
 
 type AuthState = 'loading' | 'needs_setup' | 'needs_login' | 'authenticated';
@@ -262,6 +262,8 @@ function LoginScreen({
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  // Set when the password was right and a second factor is needed.
+  const [challenge, setChallenge] = useState<string | null>(null);
   const passwordId = useId();
 
   async function handleSubmit(e: React.FormEvent) {
@@ -270,7 +272,12 @@ function LoginScreen({
     setLoading(true);
 
     try {
-      await authLogin(password);
+      const result = await authLogin(password);
+      if (result.twofa_required) {
+        setChallenge(result.challenge);
+        setPassword('');
+        return;
+      }
       onComplete();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed');
@@ -285,14 +292,16 @@ function LoginScreen({
         <div className="flex flex-col items-center mb-8">
           <Logo />
           <h1 className="text-xl font-semibold text-gray-100 mt-6">
-            Sign In
+            {challenge ? 'Two-Factor Verification' : 'Sign In'}
           </h1>
-          <p className="text-sm text-gray-500 mt-2">
-            Enter your password to access the dashboard.
+          <p className="text-sm text-gray-500 mt-2 text-center">
+            {challenge
+              ? 'Enter the code from your authenticator app.'
+              : 'Enter your password to access the dashboard.'}
           </p>
         </div>
 
-        {readonlyPassword && (
+        {readonlyPassword && !challenge && (
           <div className="mb-6 p-3 rounded-lg bg-amber-500/10 border border-amber-500/20 text-sm text-amber-300 text-center">
             This instance is in read-only mode. The login password is{' '}
             <code className="font-mono font-semibold bg-amber-500/20 px-1.5 py-0.5 rounded-sm">
@@ -301,34 +310,161 @@ function LoginScreen({
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label htmlFor={passwordId} className="block text-sm font-medium text-gray-400 mb-1.5">
-              Password
-            </label>
-            <input
-              id={passwordId}
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="input-field w-full"
-              placeholder="Enter your password"
-              autoComplete="current-password"
-              autoFocus
-            />
-          </div>
+        {challenge ? (
+          <SecondFactorForm
+            challenge={challenge}
+            onComplete={onComplete}
+            onRestart={(message) => {
+              setChallenge(null);
+              setError(message);
+            }}
+          />
+        ) : (
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+              <label htmlFor={passwordId} className="block text-sm font-medium text-gray-400 mb-1.5">
+                Password
+              </label>
+              <input
+                id={passwordId}
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="input-field w-full"
+                placeholder="Enter your password"
+                autoComplete="current-password"
+                autoFocus
+              />
+            </div>
 
-          <FormError message={error} />
+            <FormError message={error} />
 
-          <button
-            type="submit"
-            disabled={loading}
-            className="btn-primary w-full text-sm disabled:opacity-50"
-          >
-            {loading ? 'Signing In...' : 'Sign In'}
-          </button>
-        </form>
+            <button
+              type="submit"
+              disabled={loading}
+              className="btn-primary w-full text-sm disabled:opacity-50"
+            >
+              {loading ? 'Signing In...' : 'Sign In'}
+            </button>
+          </form>
+        )}
       </div>
     </div>
+  );
+}
+
+function SecondFactorForm({
+  challenge,
+  onComplete,
+  onRestart,
+}: {
+  challenge: string;
+  onComplete: () => void;
+  onRestart: (message: string) => void;
+}) {
+  const [useRecovery, setUseRecovery] = useState(false);
+  const [code, setCode] = useState('');
+  const [recoveryCode, setRecoveryCode] = useState('');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+  const ids = { code: useId(), recovery: useId() };
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    const factor = useRecovery
+      ? { recovery_code: recoveryCode.trim() }
+      : { code: code.replace(/\s+/g, '') };
+    if (useRecovery ? !recoveryCode.trim() : !/^\d{6}$/.test(code.replace(/\s+/g, ''))) {
+      setError(useRecovery ? 'Enter a recovery code' : 'Enter the 6-digit code');
+      return;
+    }
+    setLoading(true);
+    try {
+      await authLogin2fa(challenge, factor);
+      onComplete();
+    } catch (err) {
+      if (err instanceof AuthError && err.code === 'challenge_expired') {
+        onRestart('That sign-in took too long. Enter your password again.');
+        return;
+      }
+      if (err instanceof AuthError && err.status === 429) {
+        setError(err.message);
+      } else if (err instanceof AuthError && err.code === 'invalid_code') {
+        setError(useRecovery ? 'That recovery code is not valid.' : 'That code is not valid. Check the time on your device and try again.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Verification failed');
+      }
+      setCode('');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-4">
+      {useRecovery ? (
+        <div>
+          <label htmlFor={ids.recovery} className="block text-sm font-medium text-gray-400 mb-1.5">
+            Recovery code
+          </label>
+          <input
+            id={ids.recovery}
+            type="text"
+            value={recoveryCode}
+            onChange={(e) => setRecoveryCode(e.target.value)}
+            className="input-field w-full font-mono"
+            placeholder="xxxxx-xxxxx"
+            autoComplete="off"
+            spellCheck={false}
+            autoFocus
+          />
+        </div>
+      ) : (
+        <div>
+          <label htmlFor={ids.code} className="block text-sm font-medium text-gray-400 mb-1.5">
+            Authentication code
+          </label>
+          <input
+            id={ids.code}
+            type="text"
+            inputMode="numeric"
+            pattern="[0-9 ]*"
+            maxLength={7}
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+            className="input-field w-full font-mono tracking-widest text-center text-lg"
+            placeholder="123456"
+            autoComplete="one-time-code"
+            autoFocus
+          />
+        </div>
+      )}
+
+      <FormError message={error} />
+
+      <button type="submit" disabled={loading} className="btn-primary w-full text-sm disabled:opacity-50">
+        {loading ? 'Verifying...' : 'Verify'}
+      </button>
+      <div className="flex items-center justify-between text-xs">
+        <button
+          type="button"
+          onClick={() => {
+            setUseRecovery(!useRecovery);
+            setError('');
+          }}
+          className="text-gray-500 hover:text-amber-400 transition-colors"
+        >
+          {useRecovery ? 'Use an authenticator code' : 'Use a recovery code'}
+        </button>
+        <button
+          type="button"
+          onClick={() => onRestart('')}
+          className="text-gray-500 hover:text-amber-400 transition-colors"
+        >
+          Back to password
+        </button>
+      </div>
+    </form>
   );
 }

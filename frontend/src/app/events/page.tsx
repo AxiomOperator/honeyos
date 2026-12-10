@@ -13,8 +13,11 @@ import {
 import { useStore } from '@/stores/useStore';
 import SeverityBadge from '@/components/ui/SeverityBadge';
 import ProtocolBadge from '@/components/ui/ProtocolBadge';
-import { formatDate, formatRelativeTime, revealControlChars, truncateText } from '@/utils/formatters';
-import { useUrlFilters } from '@/utils/useUrlFilters';
+import InternalBadge from '@/components/ui/InternalBadge';
+import EventDetailView from '@/components/shared/EventDetailView';
+import { summarizeEvent } from '@/lib/eventSummary';
+import { formatDate, formatRelativeTime, revealControlChars } from '@/utils/formatters';
+import { useDebouncedUrlParam, useUrlFilters } from '@/utils/useUrlFilters';
 import { getEvent, getEventsExportUrl } from '@/lib/api';
 import type { Event } from '@/lib/api';
 import { EVENT_PROTOCOLS, EVENT_TYPES, SEVERITIES, formatEventType } from '@/lib/constants';
@@ -32,8 +35,12 @@ export default function EventsPage() {
     eventsLoading,
     eventsError,
     fetchEvents,
+    sensors,
+    fetchSensors,
   } = useStore(
     useShallow((s) => ({
+      sensors: s.sensors,
+      fetchSensors: s.fetchSensors,
       events: s.events,
       eventsTotal: s.eventsTotal,
       eventsPage: s.eventsPage,
@@ -61,6 +68,9 @@ export default function EventsPage() {
     severity: useId(),
     startDate: useId(),
     endDate: useId(),
+    sensor: useId(),
+    internal: useId(),
+    incident: useId(),
   };
 
   const filterEventType = getParam('event_type');
@@ -68,6 +78,16 @@ export default function EventsPage() {
   const filterSeverity = getParam('severity');
   const filterStartDate = getParam('start_date');
   const filterEndDate = getParam('end_date');
+  const filterSensor = getParam('sensor_id');
+  const filterInternal = getParam('is_internal');
+  const filterIncident = getParam('incident_id');
+  const [incidentInput, setIncidentInput] = useDebouncedUrlParam('incident_id');
+
+  useEffect(() => {
+    void fetchSensors();
+  }, [fetchSensors]);
+  const sensorItems = sensors?.items ?? [];
+  const sensorNames = new Map(sensorItems.map((s) => [s.id, s.name]));
 
   const loadEvents = useCallback(
     (page: number = 1) => {
@@ -79,9 +99,13 @@ export default function EventsPage() {
         severity: filterSeverity || undefined,
         start_date: filterStartDate || undefined,
         end_date: filterEndDate || undefined,
+        sensor_id: filterSensor || undefined,
+        is_internal: filterInternal || undefined,
+        incident_id: filterIncident || undefined,
       });
     },
-    [fetchEvents, filterEventType, filterProtocol, filterSeverity, filterStartDate, filterEndDate]
+    [fetchEvents, filterEventType, filterProtocol, filterSeverity, filterStartDate, filterEndDate,
+      filterSensor, filterInternal, filterIncident]
   );
 
   useEffect(() => {
@@ -161,7 +185,9 @@ export default function EventsPage() {
     clearParams('event');
   };
 
-  const hasActiveFilters = filterEventType || filterProtocol || filterSeverity || filterStartDate || filterEndDate;
+  const hasActiveFilters =
+    filterEventType || filterProtocol || filterSeverity || filterStartDate || filterEndDate ||
+    filterSensor || filterInternal || filterIncident;
 
   // Server-side export: covers every matching event, not just this page.
   const handleExport = () => {
@@ -171,6 +197,9 @@ export default function EventsPage() {
       severity: filterSeverity,
       start_date: filterStartDate,
       end_date: filterEndDate,
+      sensor_id: filterSensor,
+      is_internal: filterInternal,
+      incident_id: filterIncident,
     });
     window.open(url, '_blank', 'noopener');
   };
@@ -221,7 +250,7 @@ export default function EventsPage() {
               </button>
             )}
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div>
               <label htmlFor={ids.eventType} className="label-text">Event Type</label>
               <select
@@ -290,6 +319,51 @@ export default function EventsPage() {
                 className="input-field w-full"
               />
             </div>
+            <div>
+              <label htmlFor={ids.internal} className="label-text">Source</label>
+              <select
+                id={ids.internal}
+                value={filterInternal}
+                onChange={(e) => handleFilterChange('is_internal', e.target.value)}
+                className="select-field w-full"
+              >
+                <option value="">Internal and external</option>
+                <option value="true">Internal (LAN) only</option>
+                <option value="false">External only</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor={ids.sensor} className="label-text">Sensor</label>
+              <select
+                id={ids.sensor}
+                value={filterSensor}
+                onChange={(e) => handleFilterChange('sensor_id', e.target.value)}
+                className="select-field w-full"
+              >
+                <option value="">All sensors</option>
+                <option value="local">This host</option>
+                {sensorItems.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+                {filterSensor && filterSensor !== 'local' && !sensorNames.has(filterSensor) && (
+                  <option value={filterSensor}>{filterSensor}</option>
+                )}
+              </select>
+            </div>
+            <div>
+              <label htmlFor={ids.incident} className="label-text">Incident ID</label>
+              <input
+                id={ids.incident}
+                type="text"
+                value={incidentInput}
+                onChange={(e) => setIncidentInput(e.target.value.trim())}
+                className="input-field w-full font-mono"
+                placeholder="Any incident"
+                spellCheck={false}
+              />
+            </div>
           </div>
         </div>
       )}
@@ -351,6 +425,9 @@ export default function EventsPage() {
                   <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
                     Details
                   </th>
+                  <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                    Incident
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#2a2a3a]/50">
@@ -385,8 +462,14 @@ export default function EventsPage() {
                       <td className="px-4 py-3">
                         <ProtocolBadge protocol={event.protocol} />
                       </td>
-                      <td className="px-4 py-3 text-sm font-mono text-amber-400">
+                      <td className="px-4 py-3 text-sm font-mono text-amber-400 whitespace-nowrap">
                         {event.source_ip}
+                        {event.is_internal && <InternalBadge className="ml-2" />}
+                        {event.sensor_id && (
+                          <span className="block text-xs text-gray-500 font-sans">
+                            via {sensorNames.get(event.sensor_id) ?? event.sensor_id}
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-sm font-mono text-gray-400">
                         {event.destination_port || '-'}
@@ -395,9 +478,20 @@ export default function EventsPage() {
                         <SeverityBadge severity={event.severity} />
                       </td>
                       <td className="px-4 py-3 text-sm text-gray-500 max-w-xs truncate">
-                        {event.details
-                          ? revealControlChars(truncateText(JSON.stringify(event.details), 60), { multiline: false })
-                          : '-'}
+                        {summarizeEvent(event, 60) || '-'}
+                      </td>
+                      <td className="px-4 py-3 text-sm whitespace-nowrap">
+                        {event.incident_id ? (
+                          <Link
+                            href={`/incidents/${encodeURIComponent(event.incident_id)}`}
+                            onClick={(e) => e.stopPropagation()}
+                            className="text-amber-400 hover:text-amber-300"
+                          >
+                            View
+                          </Link>
+                        ) : (
+                          <span className="text-gray-600">-</span>
+                        )}
                       </td>
                     </tr>
                 ))}
@@ -477,6 +571,7 @@ export default function EventsPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <ProtocolBadge protocol={selectedEvent.protocol} />
                 <SeverityBadge severity={selectedEvent.severity} />
+                {selectedEvent.is_internal && <InternalBadge />}
                 <span className="text-xs text-gray-500">
                   {formatRelativeTime(selectedEvent.timestamp)}
                 </span>
@@ -492,6 +587,12 @@ export default function EventsPage() {
                 {selectedEvent.session_id && (
                   <DetailRow label="Session" value={selectedEvent.session_id} mono link={`/sessions/${encodeURIComponent(selectedEvent.session_id)}`} />
                 )}
+                {selectedEvent.incident_id && (
+                  <DetailRow label="Incident" value={selectedEvent.incident_id} mono link={`/incidents/${encodeURIComponent(selectedEvent.incident_id)}`} />
+                )}
+                {selectedEvent.sensor_id && (
+                  <DetailRow label="Sensor" value={sensorNames.get(selectedEvent.sensor_id) ?? selectedEvent.sensor_id} />
+                )}
                 {selectedEvent.user_agent && (
                   <DetailRow label="User Agent" value={revealControlChars(selectedEvent.user_agent, { multiline: false })} />
                 )}
@@ -503,9 +604,9 @@ export default function EventsPage() {
                   <span className="text-xs font-medium text-gray-500 uppercase tracking-wider">
                     Details
                   </span>
-                  <pre className="mt-1 text-sm font-mono text-gray-400 bg-[#0a0a0f] rounded-lg p-3 overflow-auto max-h-48">
-                    {JSON.stringify(selectedEvent.details, null, 2)}
-                  </pre>
+                  <div className="mt-2">
+                    <EventDetailView event={selectedEvent} />
+                  </div>
                 </div>
               )}
 

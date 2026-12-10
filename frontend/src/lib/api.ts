@@ -30,6 +30,12 @@ export interface Event {
   geolocation: Record<string, unknown> | null;
   created_at: string | null;
   updated_at: string | null;
+  /** True when the source is on the local network (newer backends). */
+  is_internal?: boolean;
+  /** The incident this event was grouped into, if any. */
+  incident_id?: string | null;
+  /** The remote sensor that reported it; null for this host. */
+  sensor_id?: string | null;
 }
 
 export interface ThreatIntelMatch {
@@ -81,6 +87,8 @@ export interface SessionSummary {
   status: string;
   /** Time of the last recorded activity (newer backends only). */
   last_activity?: string | null;
+  /** The remote sensor that recorded it; null for this host. */
+  sensor_id?: string | null;
 }
 
 /** A session as returned by GET /api/sessions/:id, with its recordings. */
@@ -143,6 +151,9 @@ export interface DashboardSummary {
   top_attackers: Array<{ ip: string; count: number; last_seen: string; country?: string; country_code?: string; org?: string }>;
   protocol_breakdown: Array<{ protocol: string; count: number }>;
   recent_events: Event[];
+  open_incidents?: number;
+  open_critical_incidents?: number;
+  internal_sources?: number;
 }
 
 export interface TimelinePoint {
@@ -212,6 +223,8 @@ export interface AttackerParams {
   country_code?: string;
   search?: string;
   sort_by?: string;
+  /** 'local' = this host; otherwise a sensor id (central mode). */
+  sensor_id?: string;
 }
 
 export interface PaginatedResponse<T> {
@@ -333,6 +346,8 @@ export interface AuthStatus {
   readonly_password?: string;
   /** First-run setup needs the one-time token from the backend logs. */
   setup_token_required?: boolean;
+  /** Two-factor sign-in is on for the admin account. */
+  twofa_enabled?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +493,11 @@ export interface EventParams {
   source_ip?: string;
   start_date?: string;
   end_date?: string;
+  /** A sensor id, or "local" for events this host recorded itself. */
+  sensor_id?: string;
+  incident_id?: string;
+  /** "true" or "false". */
+  is_internal?: string;
 }
 
 export async function getEvents(params: EventParams = {}): Promise<PaginatedResponse<Event>> {
@@ -546,6 +566,8 @@ export interface SessionParams {
   protocol?: string;
   status?: string;
   source_ip?: string;
+  /** 'local' = this host; otherwise a sensor id (central mode). */
+  sensor_id?: string;
 }
 
 export async function getSessions(params: SessionParams = {}): Promise<PaginatedResponse<SessionSummary>> {
@@ -598,6 +620,12 @@ export async function updateAlert(id: string, data: Partial<Alert>): Promise<Ale
   return fetchApi<Alert>(`/alerts/${id}`, {
     method: 'PUT',
     body: JSON.stringify(data),
+  });
+}
+
+export async function deleteAlert(id: string): Promise<{ status: string; id: string }> {
+  return fetchApi<{ status: string; id: string }>(`/alerts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
   });
 }
 
@@ -687,7 +715,34 @@ export async function authSetup(password: string, setupToken: string): Promise<v
   }
 }
 
-export async function authLogin(password: string): Promise<void> {
+/** A failed auth call: the backend's message, status and error code. */
+export class AuthError extends Error {
+  readonly status: number;
+  readonly code: string | undefined;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'AuthError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function authError(res: Response, fallback: string): Promise<AuthError> {
+  const body = await readErrorBody(res);
+  let message = body.message || fallback;
+  if (res.status === 429 && !body.message) {
+    message = 'Too many attempts. Wait a minute and try again.';
+  }
+  return new AuthError(message, res.status, body.error);
+}
+
+/** What the password step answered: signed in, or a second factor is needed. */
+export type LoginResult =
+  | { twofa_required: false }
+  | { twofa_required: true; challenge: string };
+
+export async function authLogin(password: string): Promise<LoginResult> {
   const url = `${getBaseUrl()}/api/auth/login`;
   const res = await fetch(url, {
     method: 'POST',
@@ -696,8 +751,39 @@ export async function authLogin(password: string): Promise<void> {
     body: JSON.stringify({ password }),
   });
   if (!res.ok) {
-    throw new Error(await readErrorMessage(res, 'Login failed'));
+    throw await authError(res, 'Login failed');
   }
+  let body: { twofa_required?: boolean; challenge?: string } = {};
+  try {
+    body = (await res.json()) || {};
+  } catch {
+    // An empty body is a plain success.
+  }
+  if (body.twofa_required && typeof body.challenge === 'string') {
+    return { twofa_required: true, challenge: body.challenge };
+  }
+  return { twofa_required: false };
+}
+
+/** A second factor: a 6-digit authenticator code or a recovery code. */
+export type SecondFactor = { code: string } | { recovery_code: string };
+
+/** Second login step: trade the challenge and a code for a session cookie. */
+export async function authLogin2fa(
+  challenge: string,
+  factor: SecondFactor
+): Promise<{ recovery_codes_remaining?: number }> {
+  const url = `${getBaseUrl()}/api/auth/login/2fa`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ challenge, ...factor }),
+  });
+  if (!res.ok) {
+    throw await authError(res, 'Verification failed');
+  }
+  return res.json();
 }
 
 export async function authLogout(): Promise<void> {
@@ -714,18 +800,78 @@ export async function authLogout(): Promise<void> {
 
 export async function authChangePassword(
   currentPassword: string,
-  newPassword: string
+  newPassword: string,
+  factor?: SecondFactor
 ): Promise<void> {
   const url = `${getBaseUrl()}/api/auth/change-password`;
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
-    body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+      ...(factor ?? {}),
+    }),
   });
   if (!res.ok) {
-    throw new Error(await readErrorMessage(res, 'Password change failed'));
+    throw await authError(res, 'Password change failed');
   }
+}
+
+// ---------------------------------------------------------------------------
+// Two-factor authentication (signed-in admin)
+// ---------------------------------------------------------------------------
+
+export interface TwoFactorStatus {
+  enabled: boolean;
+  pending: boolean;
+  recovery_codes_remaining: number;
+}
+
+export interface TwoFactorSetup {
+  secret: string;
+  otpauth_uri: string;
+  /** An SVG document. Render only as an <img> data URI, never inline. */
+  qr_svg: string;
+}
+
+export async function getTwoFactorStatus(): Promise<TwoFactorStatus> {
+  return fetchApi<TwoFactorStatus>('/auth/2fa');
+}
+
+export async function startTwoFactorSetup(): Promise<TwoFactorSetup> {
+  return fetchApi<TwoFactorSetup>('/auth/2fa/setup', { method: 'POST', body: '{}' });
+}
+
+// enable/disable/regenerate answer a wrong code with 401: that is a form
+// answer, not an expired session, so they use raw fetch like the auth calls.
+async function postAuth<T>(path: string, body: object, fallback: string): Promise<T> {
+  const res = await fetch(`${getBaseUrl()}/api${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    throw await authError(res, fallback);
+  }
+  return res.json();
+}
+
+export async function enableTwoFactor(code: string): Promise<{ recovery_codes: string[] }> {
+  return postAuth('/auth/2fa/enable', { code }, 'Could not enable two-factor sign-in');
+}
+
+export async function disableTwoFactor(password: string, factor: SecondFactor): Promise<void> {
+  await postAuth('/auth/2fa/disable', { password, ...factor }, 'Could not disable two-factor sign-in');
+}
+
+export async function regenerateRecoveryCodes(
+  password: string,
+  code: string
+): Promise<{ recovery_codes: string[] }> {
+  return postAuth('/auth/2fa/recovery-codes', { password, code }, 'Could not regenerate recovery codes');
 }
 
 // ---------------------------------------------------------------------------
@@ -777,4 +923,348 @@ export async function refreshCensys(): Promise<CensysSnapshot> {
 
 export async function getBannerComparison(): Promise<{ items: BannerComparison[] }> {
   return fetchApi<{ items: BannerComparison[] }>('/perimeter/banners');
+}
+
+// ---------------------------------------------------------------------------
+// Incidents
+// ---------------------------------------------------------------------------
+
+export type IncidentStatus = 'open' | 'acknowledged' | 'closed';
+
+export interface Incident {
+  id: string;
+  source_ip: string;
+  sensor_id: string | null;
+  status: IncidentStatus | string;
+  severity: string;
+  first_seen: string | null;
+  last_seen: string | null;
+  event_count: number;
+  protocols: string[];
+  summary: string | null;
+  notes: string | null;
+  is_internal: boolean;
+  acknowledged_at: string | null;
+  acknowledged_by: string | null;
+}
+
+export interface IncidentCredential {
+  protocol: string;
+  username: string | null;
+  password: string | null;
+  count: number;
+  first_seen: string | null;
+}
+
+export interface IncidentDetail {
+  incident: Incident;
+  events: Event[];
+  events_total: number;
+  events_truncated: boolean;
+  sessions: SessionSummary[];
+  credentials: IncidentCredential[];
+}
+
+export interface IncidentParams {
+  page?: number;
+  per_page?: number;
+  /** One status or a comma-separated list. */
+  status?: string;
+  severity?: string;
+  ip?: string;
+  /** A sensor id, or "local". */
+  sensor_id?: string;
+  /** "true" or "false". */
+  is_internal?: string;
+}
+
+export async function getIncidents(params: IncidentParams = {}): Promise<PaginatedResponse<Incident>> {
+  return fetchApi<PaginatedResponse<Incident>>(`/incidents${buildQuery(params)}`);
+}
+
+export async function getIncident(id: string): Promise<IncidentDetail> {
+  return fetchApi<IncidentDetail>(`/incidents/${encodeURIComponent(id)}`);
+}
+
+export async function updateIncident(
+  id: string,
+  data: { status?: string; notes?: string }
+): Promise<Incident> {
+  return fetchApi<Incident>(`/incidents/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function acknowledgeIncidents(
+  target: { ids: string[] } | { all_open: true }
+): Promise<{ updated: number }> {
+  return fetchApi<{ updated: number }>('/incidents/acknowledge', {
+    method: 'POST',
+    body: JSON.stringify(target),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Alert channels
+// ---------------------------------------------------------------------------
+
+export interface AlertChannelType {
+  type: string;
+  required: string[];
+  optional: string[];
+  secret_fields: string[];
+}
+
+export interface AlertChannels {
+  types: AlertChannelType[];
+  builtin_notifications: string[];
+}
+
+export async function getAlertChannels(): Promise<AlertChannels> {
+  return fetchApi<AlertChannels>('/alerts/channels');
+}
+
+// ---------------------------------------------------------------------------
+// Integrations (event forwarding)
+// ---------------------------------------------------------------------------
+
+export interface SyslogConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  protocol: string;
+  format: string;
+  facility: string | number;
+  tls_verify: boolean;
+  ca_cert: string;
+}
+
+export interface HttpForwardConfig {
+  enabled: boolean;
+  url: string;
+  headers: Record<string, string>;
+  verify_tls: boolean;
+}
+
+export interface ForwardingConfig {
+  syslog: SyslogConfig;
+  http: HttpForwardConfig;
+  queue_size: number | null;
+  batch_size: number | null;
+}
+
+export interface ForwardingOutputStats {
+  queued: number;
+  sent: number;
+  dropped: number;
+  failures: number;
+  last_error: string | null;
+  last_success: string | null;
+}
+
+export interface ForwardingView {
+  config: ForwardingConfig;
+  saved_in_dashboard: boolean;
+  active_outputs: string[];
+  stats: Record<string, ForwardingOutputStats>;
+  options: { syslog_protocols: string[]; syslog_formats: string[] };
+}
+
+export interface SensorLinkStats {
+  central_url?: string;
+  last_heartbeat_ok?: string | boolean | null;
+  [key: string]: unknown;
+}
+
+export interface IntegrationsOverview {
+  forwarding: ForwardingView;
+  sensor: { mode: string; version: string; link: SensorLinkStats | null };
+}
+
+export type ForwardingUpdate = {
+  syslog?: Partial<SyslogConfig>;
+  http?: Partial<HttpForwardConfig>;
+  queue_size?: number | null;
+  batch_size?: number | null;
+};
+
+export interface ForwardingTestResult {
+  ok: boolean;
+  error: string | null;
+}
+
+export async function getIntegrations(): Promise<IntegrationsOverview> {
+  return fetchApi<IntegrationsOverview>('/integrations');
+}
+
+export async function updateForwarding(data: ForwardingUpdate): Promise<ForwardingView> {
+  return fetchApi<ForwardingView>('/integrations/forwarding', {
+    method: 'PUT',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function testForwarding(
+  output?: 'syslog' | 'http',
+  config?: ForwardingUpdate
+): Promise<{ results: Record<string, ForwardingTestResult> }> {
+  return fetchApi<{ results: Record<string, ForwardingTestResult> }>('/integrations/forwarding/test', {
+    method: 'POST',
+    body: JSON.stringify({ output, config }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Sensors
+// ---------------------------------------------------------------------------
+
+export interface Sensor {
+  id: string;
+  name: string;
+  created_at: string | null;
+  last_seen: string | null;
+  last_ip: string | null;
+  hostname: string | null;
+  version: string | null;
+  event_count: number;
+  stats: Record<string, unknown> | null;
+  revoked: boolean;
+  online: boolean;
+}
+
+export interface SensorsResponse {
+  mode: 'standalone' | 'sensor' | 'central' | string;
+  items: Sensor[];
+  link: SensorLinkStats | null;
+}
+
+export async function getSensors(): Promise<SensorsResponse> {
+  return fetchApi<SensorsResponse>('/sensors');
+}
+
+export async function registerSensor(name: string): Promise<{ sensor: Sensor; api_key: string }> {
+  return fetchApi<{ sensor: Sensor; api_key: string }>('/sensors', {
+    method: 'POST',
+    body: JSON.stringify({ name }),
+  });
+}
+
+export async function revokeSensor(id: string): Promise<{ status: string; sensor: Sensor }> {
+  return fetchApi<{ status: string; sensor: Sensor }>(`/sensors/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Breadcrumbs (honeytokens planted on real machines)
+// ---------------------------------------------------------------------------
+
+export interface BreadcrumbType {
+  type: string;
+  name: string;
+  /** Where to plant it. */
+  plant: string;
+}
+
+export interface BreadcrumbFile {
+  filename: string;
+  content: string;
+}
+
+export interface Breadcrumb {
+  id: string;
+  type: string;
+  label: string;
+  host: string;
+  username: string | null;
+  filename: string | null;
+  filenames?: string[];
+  created_at: string | null;
+  last_triggered_at: string | null;
+  trigger_count: number;
+  last_trigger: {
+    event_id: string;
+    source_ip: string;
+    protocol: string;
+    timestamp: string | null;
+  } | null;
+  /** Present only when the backend returns content (not in read-only mode). */
+  content?: string;
+  files?: BreadcrumbFile[];
+}
+
+export async function getBreadcrumbTypes(): Promise<{ types: BreadcrumbType[] }> {
+  return fetchApi<{ types: BreadcrumbType[] }>('/breadcrumbs/types');
+}
+
+export async function getBreadcrumbs(): Promise<{ breadcrumbs: Breadcrumb[]; default_host: string }> {
+  return fetchApi<{ breadcrumbs: Breadcrumb[]; default_host: string }>('/breadcrumbs');
+}
+
+export async function createBreadcrumb(data: { type: string; label: string; host?: string }): Promise<Breadcrumb> {
+  return fetchApi<Breadcrumb>('/breadcrumbs', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function deleteBreadcrumb(id: string): Promise<void> {
+  await fetchApi<unknown>(`/breadcrumbs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ---------------------------------------------------------------------------
+// System
+// ---------------------------------------------------------------------------
+
+export interface Persona {
+  id?: string;
+  label?: string;
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface SystemInfo {
+  version: string;
+  started_at: string;
+  uptime_seconds: number;
+  db_size_bytes: number | null;
+  backup_count: number;
+  last_backup_at: string | null;
+  backup_interval_hours: number;
+  persona: Persona | null;
+}
+
+export interface Backup {
+  name: string;
+  kind: 'auto' | 'manual' | 'pre-update' | string;
+  size_bytes: number;
+  created_at: string | null;
+}
+
+export interface BackupsResponse {
+  backups: Backup[];
+  directory: string;
+  keep: number;
+  interval_hours: number;
+}
+
+export async function getSystemInfo(): Promise<SystemInfo> {
+  return fetchApi<SystemInfo>('/system/info');
+}
+
+export async function getPersonas(): Promise<{ personas: Persona[] }> {
+  return fetchApi<{ personas: Persona[] }>('/system/personas');
+}
+
+export async function getBackups(): Promise<BackupsResponse> {
+  return fetchApi<BackupsResponse>('/system/backups');
+}
+
+export async function createBackup(): Promise<Backup> {
+  return fetchApi<Backup>('/system/backups', { method: 'POST', body: '{}' });
+}
+
+export function getBackupDownloadUrl(name: string): string {
+  return `${getBaseUrl()}/api/system/backups/${encodeURIComponent(name)}/download`;
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import clsx from 'clsx';
@@ -17,18 +17,22 @@ import {
   Server,
   KeyRound,
   LogOut,
+  ShieldAlert,
+  Footprints,
 } from 'lucide-react';
 import { useStore } from '@/stores/useStore';
 import { authLogout } from '@/lib/api';
 
 const navItems = [
   { href: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { href: '/incidents', label: 'Incidents', icon: ShieldAlert },
   { href: '/events', label: 'Events', icon: Activity },
   { href: '/attackers', label: 'Attackers', icon: Users },
   { href: '/credentials', label: 'Credentials', icon: KeyRound },
   { href: '/sessions', label: 'Sessions', icon: Terminal },
   { href: '/honeypots', label: 'Honeypots', icon: Server },
   { href: '/alerts', label: 'Alerts', icon: Bell },
+  { href: '/breadcrumbs', label: 'Breadcrumbs', icon: Footprints },
   { href: '/network', label: 'Network', icon: Globe },
   { href: '/settings', label: 'Settings', icon: Settings },
 ];
@@ -44,6 +48,15 @@ export default function AppShell({ children }: AppShellProps) {
   const fetchDashboard = useStore((s) => s.fetchDashboard);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
+  const openIncidentCount = useStore((s) => s.openIncidentCount);
+  const fetchOpenIncidentCount = useStore((s) => s.fetchOpenIncidentCount);
+
+  // Keep the open-incident badge current on every page.
+  useEffect(() => {
+    void fetchOpenIncidentCount();
+    const interval = setInterval(() => void fetchOpenIncidentCount(), 30000);
+    return () => clearInterval(interval);
+  }, [fetchOpenIncidentCount, pathname]);
 
   const handleActiveNavClick = (href: string) => {
     if (href === '/dashboard') {
@@ -130,6 +143,10 @@ export default function AppShell({ children }: AppShellProps) {
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = pathname === item.href || pathname.startsWith(item.href + '/');
+            const badge =
+              item.href === '/incidents' && openIncidentCount ? openIncidentCount : 0;
+            const badgeText = badge > 99 ? '99+' : String(badge);
+            const label = badge ? `${item.label} (${badge} open)` : item.label;
 
             return (
               <Link
@@ -142,12 +159,25 @@ export default function AppShell({ children }: AppShellProps) {
                     ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
                     : 'text-gray-400 hover:text-gray-200 hover:bg-[#1c1c28] border border-transparent'
                 )}
-                title={!sidebarOpen ? item.label : undefined}
-                aria-label={!sidebarOpen ? item.label : undefined}
+                title={!sidebarOpen ? label : undefined}
+                aria-label={!sidebarOpen || badge ? label : undefined}
                 aria-current={isActive ? 'page' : undefined}
               >
-                <Icon className={clsx('w-5 h-5 shrink-0', isActive && 'text-amber-500')} aria-hidden="true" />
-                {sidebarOpen && <span>{item.label}</span>}
+                <span className="relative shrink-0">
+                  <Icon className={clsx('w-5 h-5', isActive && 'text-amber-500')} aria-hidden="true" />
+                  {badge > 0 && !sidebarOpen && (
+                    <span className="absolute -top-1.5 -right-1.5 w-2.5 h-2.5 rounded-full bg-red-500" aria-hidden="true" />
+                  )}
+                </span>
+                {sidebarOpen && <span className="flex-1">{item.label}</span>}
+                {sidebarOpen && badge > 0 && (
+                  <span
+                    className="px-1.5 min-w-5 text-center rounded-full text-xs font-semibold bg-red-500/20 text-red-400 border border-red-500/30"
+                    aria-hidden="true"
+                  >
+                    {badgeText}
+                  </span>
+                )}
               </Link>
             );
           })}
