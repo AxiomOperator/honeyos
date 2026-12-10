@@ -6,6 +6,7 @@ known malware distribution URLs.
 """
 
 import logging
+import time
 
 import requests
 
@@ -18,6 +19,7 @@ from services.threatfox import (
 logger = logging.getLogger(__name__)
 
 _BASE_URL = "https://urlhaus-api.abuse.ch/v1"
+REQUEST_TIMEOUT_SECONDS = 8
 
 # Tags that describe architecture/format rather than malware families.
 # Used to skip past them when selecting a malware name from the tags list.
@@ -62,7 +64,7 @@ class UrlhausService:
     def __init__(self, api_key: str) -> None:
         self.api_key = api_key
 
-    def analyze_iocs(self, iocs: list[str]) -> list[dict]:
+    def analyze_iocs(self, iocs: list[str], deadline: float | None = None) -> list[dict]:
         """Search URLhaus for each IOC using the appropriate endpoint.
 
         Only precise lookups are performed:
@@ -73,10 +75,16 @@ class UrlhausService:
         Bare IPs/domains are skipped — the /host/ endpoint returns every
         URL ever seen on that host, which is too noisy for session-level
         analysis.  ThreatFox handles those IOC types instead.
+
+        *deadline* is a ``time.monotonic()`` value; no new request is started
+        after it passes.
         """
         all_matches: list[dict] = []
 
         for ioc in iocs:
+            if deadline is not None and time.monotonic() >= deadline:
+                logger.info("URLhaus analysis stopped at deadline")
+                break
             endpoint, form_key = _classify_ioc(ioc)
             if not endpoint:
                 continue
@@ -93,7 +101,8 @@ class UrlhausService:
         headers = {"Auth-Key": self.api_key} if self.api_key else {}
 
         try:
-            resp = requests.post(url, data=form_data, headers=headers, timeout=15)
+            resp = requests.post(url, data=form_data, headers=headers,
+                                 timeout=REQUEST_TIMEOUT_SECONDS)
         except requests.RequestException:
             logger.warning("URLhaus request failed for %s (%s)", original_ioc, endpoint)
             return []
@@ -102,7 +111,11 @@ class UrlhausService:
             logger.warning("URLhaus returned status %d for %s", resp.status_code, original_ioc)
             return []
 
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError:
+            logger.warning("URLhaus returned invalid JSON for %s", original_ioc)
+            return []
         query_status = data.get("query_status", "unknown")
 
         if query_status in ("no_results", "no_result"):

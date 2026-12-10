@@ -9,6 +9,8 @@ from flask import Blueprint, jsonify, request
 
 from models import DailyStat, Event, Honeypot, IPGeoCache, Session, db, _iso_utc
 from services.event_processor import EventProcessor
+from services.retention import _fmt
+from utils.pagination import BadRequest, parse_int
 
 dashboard_bp = Blueprint("dashboard", __name__)
 
@@ -25,7 +27,10 @@ def summary():
         total_events, active_sessions, active_honeypots, threat_level,
         top_attackers, protocol_breakdown, recent_events
     """
-    hours = int(request.args.get("hours", 24))
+    try:
+        hours = parse_int(request.args, "hours", 24)
+    except BadRequest as exc:
+        return exc.response()
     hours = max(1, min(hours, 720))
     since = datetime.now(timezone.utc) - timedelta(hours=hours)
 
@@ -122,7 +127,10 @@ def timeline():
 
     Returns a plain array of { timestamp, count } objects.
     """
-    hours = int(request.args.get("hours", 24))
+    try:
+        hours = parse_int(request.args, "hours", 24)
+    except BadRequest as exc:
+        return exc.response()
     hours = max(1, min(hours, 720))  # 1 hour to 30 days
     bucket_minutes = 10
 
@@ -154,7 +162,12 @@ def timeline():
         "WHERE timestamp >= :start "
         "GROUP BY bucket"
     )
-    rows = db.session.execute(bucket_sql, {"bm": bucket_minutes, "start": start}).fetchall()
+    # Bind the cutoff as text in the stored DATETIME format (naive UTC,
+    # space-separated): raw SQL gets no SQLAlchemy type conversion, and
+    # sqlite3's implicit datetime adapter is deprecated.
+    rows = db.session.execute(
+        bucket_sql, {"bm": bucket_minutes, "start": _fmt(start)},
+    ).fetchall()
     for bucket_key, cnt in rows:
         if bucket_key in buckets:
             buckets[bucket_key] = cnt
@@ -175,7 +188,10 @@ def history():
 
     Returns an array of daily stat objects.
     """
-    days = int(request.args.get("days", 30))
+    try:
+        days = parse_int(request.args, "days", 30)
+    except BadRequest as exc:
+        return exc.response()
     days = max(1, min(days, 365))
     since = (datetime.now(timezone.utc) - timedelta(days=days)).date()
 

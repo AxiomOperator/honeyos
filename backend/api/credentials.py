@@ -6,6 +6,7 @@ username+password combinations from authentication events.
 from flask import Blueprint, jsonify, request
 
 from models import Event, db
+from utils.pagination import BadRequest, parse_int
 
 credentials_bp = Blueprint("credentials", __name__)
 
@@ -23,7 +24,10 @@ def get_credentials():
         limit     (int)  default 50, max 200
     """
     protocol = request.args.get("protocol")
-    limit = min(int(request.args.get("limit", 50)), 200)
+    try:
+        limit = parse_int(request.args, "limit", 50, minimum=1, maximum=200, clamp=True)
+    except BadRequest as exc:
+        return exc.response()
 
     # --- Base filters common to all three queries -------------------------
     base_filters = [
