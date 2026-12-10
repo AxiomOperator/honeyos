@@ -220,7 +220,12 @@ def accept_loop(server_socket: socket.socket, stop_event: threading.Event,
 def bind_tcp(port: int, backlog: int = 128) -> socket.socket:
     """Create a listening TCP socket on all interfaces (raises OSError)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        # Windows: SO_REUSEADDR would let a second listener share the port
+        # silently, hiding a port conflict.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.settimeout(1.0)
     try:
         sock.bind(("0.0.0.0", port))
