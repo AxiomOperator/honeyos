@@ -11,6 +11,9 @@
 #   HONEYOS_MDNS=1             install avahi so the Pi answers to <hostname>.local
 #                              (off by default: mDNS announces the device)
 #   HONEYOS_ASSUME_YES=1       answer "yes" to prompts
+#
+# Update an existing install (backup, pull, rebuild, health check, rollback):
+#   sudo bash /opt/honeyos/bin/setup-pi.sh --update
 
 set -euo pipefail
 
@@ -42,6 +45,12 @@ confirm() {
 if [ "$EUID" -ne 0 ]; then
     echo "Please run as root: curl -sSL <url> | sudo bash   (or: sudo bash setup-pi.sh)"
     exit 1
+fi
+
+if [ "${1:-}" = "--update" ]; then
+    [ -f "$INSTALL_DIR/bin/update.sh" ] \
+        || { echo "No HoneyOS install with bin/update.sh in $INSTALL_DIR" >&2; exit 1; }
+    exec env HONEYOS_DIR="$INSTALL_DIR" bash "$INSTALL_DIR/bin/update.sh"
 fi
 
 # Check architecture

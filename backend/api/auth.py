@@ -5,6 +5,7 @@ Provides Pi-hole-style single-admin authentication:
 - First-run setup (create password), gated by a one-time setup token
 - Login / logout
 - Change password
+- Optional TOTP two-factor login with one-time recovery codes
 
 Supports multiple concurrent sessions (e.g. phone + laptop) by storing
 each session as a row in the AuthSession table.  Only the SHA-256 of a
@@ -19,6 +20,7 @@ token, which is printed to the server log on startup (or taken from the
 """
 
 import hashlib
+import json
 import logging
 import os
 import secrets
@@ -31,6 +33,7 @@ from sqlalchemy.exc import IntegrityError
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from models import AuthSession, SystemConfig, db
+from services import totp
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,13 @@ auth_bp = Blueprint("auth", __name__)
 _KEY_PASSWORD_HASH = "admin_password_hash"
 # Key stored in SystemConfig for the generated one-time setup token
 _KEY_SETUP_TOKEN = "setup_token"
+
+# Two-factor state (all in SystemConfig).  2FA is enabled iff
+# _KEY_TOTP_SECRET exists.  Secrets are Fernet-encrypted (services.totp).
+_KEY_TOTP_SECRET = "totp_secret"
+_KEY_TOTP_PENDING = "totp_pending_secret"
+_KEY_TOTP_LAST_STEP = "totp_last_step"
+_KEY_TOTP_RECOVERY = "totp_recovery_hashes"
 
 SESSION_COOKIE_NAME = "honeyos_session"
 
@@ -115,6 +125,10 @@ class LoginThrottle:
 
 
 login_throttle = LoginThrottle()
+# Wrong second-factor codes have their own record, cleared only by a correct
+# code: a correct password must not reset it, or knowing the password would
+# allow unlimited code guessing by alternating the two steps.
+twofa_throttle = LoginThrottle()
 
 
 def _client_ip() -> str:
@@ -238,6 +252,138 @@ def is_authenticated(cookie_token: str | None) -> bool:
     return age_hours <= timeout
 
 
+def _caller_authenticated() -> bool:
+    return is_authenticated(request.cookies.get(SESSION_COOKIE_NAME))
+
+
+def _password_ok(password) -> bool:
+    stored_hash = _get_config_value(_KEY_PASSWORD_HASH)
+    return bool(stored_hash and isinstance(password, str)
+                and check_password_hash(stored_hash, password))
+
+
+# ---------------------------------------------------------------------------
+# Two-factor (TOTP) state
+# ---------------------------------------------------------------------------
+
+
+def _secret_key() -> str:
+    return str(current_app.config.get("SECRET_KEY") or "")
+
+
+def twofa_enabled() -> bool:
+    """True once a TOTP secret has been confirmed and stored."""
+    return _get_config_value(_KEY_TOTP_SECRET) is not None
+
+
+def _stored_totp_secret(key: str = _KEY_TOTP_SECRET) -> str | None:
+    token = _get_config_value(key)
+    return totp.decrypt_secret(token, _secret_key()) if token else None
+
+
+def _last_step() -> int | None:
+    value = _get_config_value(_KEY_TOTP_LAST_STEP)
+    try:
+        return int(value) if value is not None else None
+    except ValueError:
+        return None
+
+
+def _recovery_hashes() -> list[str]:
+    value = _get_config_value(_KEY_TOTP_RECOVERY)
+    try:
+        hashes = json.loads(value) if value else []
+    except ValueError:
+        return []
+    return [h for h in hashes if isinstance(h, str)]
+
+
+def _store_recovery_codes() -> list[str]:
+    """Generate fresh recovery codes, stage their hashes, return the codes.
+
+    The caller commits.  Old codes stop working.
+    """
+    codes = totp.generate_recovery_codes()
+    _set_config_value(_KEY_TOTP_RECOVERY, json.dumps([totp.hash_recovery_code(c) for c in codes]))
+    return codes
+
+
+def _check_second_factor(code: str | None = None, recovery_code: str | None = None) -> str | None:
+    """Verify a TOTP or recovery code against the enabled secret.
+
+    Returns "totp" or "recovery" on success (state staged; caller commits),
+    None on failure.  A TOTP step, once accepted, never works again; a
+    recovery code is removed when used.
+    """
+    if code:
+        secret = _stored_totp_secret()
+        if secret:
+            step = totp.verify(secret, str(code), last_step=_last_step())
+            if step is not None:
+                _set_config_value(_KEY_TOTP_LAST_STEP, str(step))
+                return "totp"
+    if recovery_code:
+        wanted = totp.hash_recovery_code(str(recovery_code))
+        hashes = _recovery_hashes()
+        for stored in hashes:
+            if secrets.compare_digest(stored, wanted):
+                hashes.remove(stored)
+                _set_config_value(_KEY_TOTP_RECOVERY, json.dumps(hashes))
+                return "recovery"
+    return None
+
+
+class LoginChallenges:
+    """Short-lived tokens bridging the password step and the 2FA step.
+
+    Held in memory (one gunicorn worker), stored hashed, each good for
+    ``ttl`` seconds and ``max_attempts`` wrong codes.  A restart just means
+    entering the password again.
+    """
+
+    def __init__(self, ttl: float = 300.0, max_attempts: int = 5, max_tracked: int = 1000) -> None:
+        self.ttl = ttl
+        self.max_attempts = max_attempts
+        self.max_tracked = max_tracked
+        self._lock = threading.Lock()
+        self._items: dict[str, tuple[float, int]] = {}  # hash -> (expires, attempts)
+
+    def issue(self, now: float | None = None) -> str:
+        now = time.monotonic() if now is None else now
+        token = secrets.token_urlsafe(32)
+        with self._lock:
+            self._items = {k: v for k, v in self._items.items() if v[0] > now}
+            if len(self._items) >= self.max_tracked:
+                oldest = sorted(self._items.items(), key=lambda kv: kv[1][0])
+                self._items = dict(oldest[len(oldest) // 2:])
+            self._items[hash_token(token)] = (now + self.ttl, 0)
+        return token
+
+    def valid(self, token: str, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            item = self._items.get(hash_token(token or ""))
+            return bool(item and item[0] > now and item[1] < self.max_attempts)
+
+    def fail(self, token: str) -> None:
+        key = hash_token(token or "")
+        with self._lock:
+            item = self._items.get(key)
+            if item:
+                self._items[key] = (item[0], item[1] + 1)
+
+    def consume(self, token: str) -> None:
+        with self._lock:
+            self._items.pop(hash_token(token or ""), None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
+login_challenges = LoginChallenges()
+
+
 # ---------------------------------------------------------------------------
 # Setup token
 # ---------------------------------------------------------------------------
@@ -308,6 +454,7 @@ def auth_status():
         "authenticated": is_authenticated(cookie_token),
         "read_only": read_only,
         "setup_token_required": not admin,
+        "twofa_enabled": twofa_enabled() if admin else False,
     }
     # Read-only mode is the public demo feature: its login password is
     # published on purpose so visitors can look around.  Everything that
@@ -375,7 +522,12 @@ def auth_setup():
 
 @auth_bp.route("/api/auth/login", methods=["POST"])
 def auth_login():
-    """Public. Validate password and issue a session cookie."""
+    """Public. Validate password and issue a session cookie.
+
+    With two-factor enabled no cookie is issued here: the response is
+    ``{"twofa_required": true, "challenge": "..."}`` and the client finishes
+    at ``POST /api/auth/login/2fa``.
+    """
     ip = _client_ip()
     retry_after = login_throttle.retry_after(ip)
     if retry_after:
@@ -386,13 +538,21 @@ def auth_login():
         return _bad_body()
     password = data.get("password", "")
 
-    stored_hash = _get_config_value(_KEY_PASSWORD_HASH)
-    if (not stored_hash or not isinstance(password, str)
-            or not check_password_hash(stored_hash, password)):
+    if not _password_ok(password):
         login_throttle.record_failure(ip)
         return jsonify({"error": "unauthorized", "message": "Invalid password"}), 401
 
     login_throttle.record_success(ip)
+    if twofa_enabled():
+        retry_after = twofa_throttle.retry_after(ip)
+        if retry_after:
+            return _throttled_response(retry_after)
+        return jsonify({
+            "twofa_required": True,
+            "challenge": login_challenges.issue(),
+            "message": "Enter the code from your authenticator app",
+        })
+
     token = _new_session_token()
     db.session.commit()
 
@@ -431,11 +591,19 @@ def auth_change_password():
     current_password = data.get("current_password", "")
     new_password = data.get("new_password", "")
 
-    stored_hash = _get_config_value(_KEY_PASSWORD_HASH)
-    if (not stored_hash or not isinstance(current_password, str)
-            or not check_password_hash(stored_hash, current_password)):
+    if not _password_ok(current_password):
         login_throttle.record_failure(ip)
         return jsonify({"error": "unauthorized", "message": "Current password is incorrect"}), 401
+
+    # With two-factor on, a stolen session plus a shoulder-surfed password
+    # must not be enough to take the account over.
+    if twofa_enabled() and not _check_second_factor(data.get("code"), data.get("recovery_code")):
+        db.session.rollback()
+        login_throttle.record_failure(ip)
+        return jsonify({
+            "error": "twofa_required",
+            "message": "A valid authenticator or recovery code is required",
+        }), 401
     login_throttle.record_success(ip)
 
     if not isinstance(new_password, str) or len(new_password) < _MIN_PASSWORD_LENGTH:
@@ -452,3 +620,154 @@ def auth_change_password():
     resp = make_response(jsonify({"message": "Password changed"}))
     _set_session_cookie(resp, token)
     return resp
+
+
+# ---------------------------------------------------------------------------
+# Two-factor (TOTP) endpoints
+# ---------------------------------------------------------------------------
+
+
+def _twofa_error(message: str, status: int = 401, error: str = "invalid_code"):
+    return jsonify({"error": error, "message": message}), status
+
+
+@auth_bp.route("/api/auth/login/2fa", methods=["POST"])
+def auth_login_2fa():
+    """Public. Second login step: {challenge, code} or {challenge, recovery_code}."""
+    ip = _client_ip()
+    retry_after = max(login_throttle.retry_after(ip), twofa_throttle.retry_after(ip))
+    if retry_after:
+        return _throttled_response(retry_after)
+
+    data = _json_body()
+    if data is None:
+        return _bad_body()
+    challenge = str(data.get("challenge") or "")
+    if not login_challenges.valid(challenge):
+        return _twofa_error("The login has expired. Enter your password again.",
+                            error="challenge_expired")
+
+    method = _check_second_factor(data.get("code"), data.get("recovery_code"))
+    if method is None:
+        db.session.rollback()
+        login_challenges.fail(challenge)
+        twofa_throttle.record_failure(ip)
+        return _twofa_error("Invalid authentication code")
+
+    login_challenges.consume(challenge)
+    twofa_throttle.record_success(ip)
+    token = _new_session_token()
+    db.session.commit()
+    if method == "recovery":
+        logger.warning("Admin signed in with a recovery code (%d left)", len(_recovery_hashes()))
+
+    resp = make_response(jsonify({
+        "message": "Logged in",
+        "recovery_codes_remaining": len(_recovery_hashes()),
+    }))
+    _set_session_cookie(resp, token)
+    return resp
+
+
+@auth_bp.route("/api/auth/2fa", methods=["GET"])
+def twofa_status():
+    """Protected. Two-factor state for the settings page."""
+    return jsonify({
+        "enabled": twofa_enabled(),
+        "pending": _get_config_value(_KEY_TOTP_PENDING) is not None,
+        "recovery_codes_remaining": len(_recovery_hashes()) if twofa_enabled() else 0,
+    })
+
+
+@auth_bp.route("/api/auth/2fa/setup", methods=["POST"])
+def twofa_setup():
+    """Protected. Start enrolment: returns a new secret, its otpauth:// URI
+    and an SVG QR code.  Nothing changes until /2fa/enable confirms a code."""
+    if twofa_enabled():
+        return _twofa_error("Two-factor authentication is already enabled", 409, "already_enabled")
+    secret = totp.generate_secret()
+    _set_config_value(_KEY_TOTP_PENDING, totp.encrypt_secret(secret, _secret_key()))
+    db.session.commit()
+    uri = totp.otpauth_uri(secret)
+    return jsonify({"secret": secret, "otpauth_uri": uri, "qr_svg": totp.qr_svg(uri)})
+
+
+@auth_bp.route("/api/auth/2fa/enable", methods=["POST"])
+def twofa_enable():
+    """Protected. Confirm enrolment with a current code: {code}.
+
+    Returns the ten recovery codes -- the only time they are shown.  Every
+    other session is signed out, since none of them passed two-factor.
+    """
+    if twofa_enabled():
+        return _twofa_error("Two-factor authentication is already enabled", 409, "already_enabled")
+    data = _json_body()
+    if data is None:
+        return _bad_body()
+    pending = _stored_totp_secret(_KEY_TOTP_PENDING)
+    if not pending:
+        return _twofa_error("Start two-factor setup first", 400, "no_pending_setup")
+    step = totp.verify(pending, str(data.get("code") or ""))
+    if step is None:
+        return _twofa_error("That code is not valid. Check the time on your phone and try again.")
+
+    _set_config_value(_KEY_TOTP_SECRET, _get_config_value(_KEY_TOTP_PENDING))
+    _set_config_value(_KEY_TOTP_LAST_STEP, str(step))
+    SystemConfig.query.filter_by(key=_KEY_TOTP_PENDING).delete()
+    codes = _store_recovery_codes()
+    current = hash_token(request.cookies.get(SESSION_COOKIE_NAME) or "")
+    AuthSession.query.filter(AuthSession.token != current).delete()
+    db.session.commit()
+    logger.info("Two-factor authentication enabled")
+    return jsonify({"message": "Two-factor authentication enabled", "recovery_codes": codes})
+
+
+@auth_bp.route("/api/auth/2fa/disable", methods=["POST"])
+def twofa_disable():
+    """Protected. Turn two-factor off: {password, code | recovery_code}."""
+    ip = _client_ip()
+    retry_after = login_throttle.retry_after(ip)
+    if retry_after:
+        return _throttled_response(retry_after)
+    data = _json_body()
+    if data is None:
+        return _bad_body()
+    if not twofa_enabled():
+        return _twofa_error("Two-factor authentication is not enabled", 409, "not_enabled")
+    if not _password_ok(data.get("password", "")) or \
+            not _check_second_factor(data.get("code"), data.get("recovery_code")):
+        db.session.rollback()
+        login_throttle.record_failure(ip)
+        return _twofa_error("Password or authentication code is incorrect")
+    login_throttle.record_success(ip)
+    SystemConfig.query.filter(SystemConfig.key.in_([
+        _KEY_TOTP_SECRET, _KEY_TOTP_PENDING, _KEY_TOTP_LAST_STEP, _KEY_TOTP_RECOVERY,
+    ])).delete(synchronize_session=False)
+    db.session.commit()
+    logger.warning("Two-factor authentication disabled")
+    return jsonify({"message": "Two-factor authentication disabled"})
+
+
+@auth_bp.route("/api/auth/2fa/recovery-codes", methods=["POST"])
+def twofa_regenerate_recovery_codes():
+    """Protected. Replace the recovery codes: {password, code}.
+
+    Returns the new codes (shown once); the old ones stop working.
+    """
+    ip = _client_ip()
+    retry_after = login_throttle.retry_after(ip)
+    if retry_after:
+        return _throttled_response(retry_after)
+    data = _json_body()
+    if data is None:
+        return _bad_body()
+    if not twofa_enabled():
+        return _twofa_error("Two-factor authentication is not enabled", 409, "not_enabled")
+    if not _password_ok(data.get("password", "")) or not _check_second_factor(data.get("code")):
+        db.session.rollback()
+        login_throttle.record_failure(ip)
+        return _twofa_error("Password or authentication code is incorrect")
+    login_throttle.record_success(ip)
+    codes = _store_recovery_codes()
+    db.session.commit()
+    return jsonify({"recovery_codes": codes})

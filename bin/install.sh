@@ -395,7 +395,8 @@ main() {
     echo ""
     echo -e "  Manage:     ${CYAN}cd ${HONEYOS_DIR} && docker compose logs -f${NC}"
     echo -e "  Stop:       ${CYAN}cd ${HONEYOS_DIR} && docker compose down${NC}"
-    echo -e "  Update:     ${CYAN}cd ${HONEYOS_DIR} && docker compose pull && docker compose up -d${NC}"
+    # update.sh backs up the database, pulls, waits for health and rolls back on failure.
+    echo -e "  Update:     ${CYAN}curl -sSL https://raw.githubusercontent.com/AxiomOperator/honeyos/main/bin/update.sh | sudo HONEYOS_DIR=${HONEYOS_DIR} bash${NC}"
     echo ""
 }
 

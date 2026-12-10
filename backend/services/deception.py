@@ -328,12 +328,35 @@ def build_site(planted: dict | None = None) -> dict:
 
 def check_event_for_honeytoken(details: dict | None,
                                raw_payload: str | None = None) -> bool:
-    """True if the event carries this install's planted password.
+    """True if the event carries planted credentials.
 
-    The password is random per install, so a match can't be a coincidence:
-    the source must have read the bait files.  Matching is by password only
-    -- usernames like "webapp" are guessable and would false-positive.
+    Two sources:
+
+    * this install's planted HTTP-bait password.  It is random per install,
+      so a match can't be a coincidence: the source must have read the bait
+      files.  Matching is by password only -- usernames like "webapp" are
+      guessable and would false-positive.
+    * breadcrumbs (``services.breadcrumbs``): lure files planted on real
+      machines, each with its own random username and secret.  A match also
+      annotates ``details`` with which breadcrumb fired
+      (``breadcrumb_id``/``_type``/``_label``), so the alert says which
+      planted copy leaked.
     """
+    if _matches_planted_password(details, raw_payload):
+        return True
+    try:
+        from services import breadcrumbs
+
+        crumb_id = breadcrumbs.match_event(details, raw_payload)
+        if crumb_id:
+            breadcrumbs.record_trigger(crumb_id, details)
+            return True
+    except Exception:
+        logger.debug("Breadcrumb check skipped", exc_info=True)
+    return False
+
+
+def _matches_planted_password(details: dict | None, raw_payload: str | None) -> bool:
     try:
         planted_password = get_secrets().get("db_password")
     except Exception:
