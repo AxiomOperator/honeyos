@@ -7,15 +7,27 @@ simple clients (psql, pgAdmin, scanners).
 """
 
 import logging
+import os
 import re
 import socket
 import struct
 import threading
 from datetime import datetime, timezone
 
+from services.protocols._common import (
+    Deadline,
+    accept_loop,
+    bind_tcp,
+    local_address,
+    recv_exact,
+    safe_process_event,
+)
 from utils.helpers import classify_auth_severity
 
 logger = logging.getLogger(__name__)
+
+# Largest frontend message accepted (was 10 MB).
+MAX_MESSAGE_BYTES = 1 << 20
 
 # -----------------------------------------------------------------------
 # Protocol constants
@@ -204,60 +216,47 @@ def _query_response(query: str, *, server_addr: str = "127.0.0.1",
     return _make_empty_result(), "SELECT 0"
 
 
-def _read_message(sock: socket.socket) -> tuple[str, bytes] | None:
-    """Read a single tagged PostgreSQL message. Returns (tag, payload) or None."""
-    tag_byte = b""
-    while len(tag_byte) < 1:
-        chunk = sock.recv(1)
-        if not chunk:
-            return None
-        tag_byte += chunk
+def _read_message(sock: socket.socket, deadline: Deadline | None = None,
+                  idle: float | None = None) -> tuple[str, bytes] | None:
+    """Read a single tagged PostgreSQL message. Returns (tag, payload) or None.
 
-    hdr = b""
-    while len(hdr) < 4:
-        chunk = sock.recv(4 - len(hdr))
-        if not chunk:
-            return None
-        hdr += chunk
-
-    length = struct.unpack("!I", hdr)[0] - 4
-    if length < 0 or length > 10_000_000:
+    Messages over MAX_MESSAGE_BYTES are refused before anything is buffered.
+    """
+    deadline = deadline or Deadline()
+    hdr = recv_exact(sock, 5, deadline, idle)
+    if hdr is None:
         return None
 
-    payload = b""
-    while len(payload) < length:
-        chunk = sock.recv(length - len(payload))
-        if not chunk:
-            return None
-        payload += chunk
+    length = struct.unpack("!I", hdr[1:5])[0] - 4
+    if length < 0 or length > MAX_MESSAGE_BYTES:
+        return None
 
-    return tag_byte.decode("ascii", errors="replace"), payload
+    payload = recv_exact(sock, length, deadline, idle) if length else b""
+    if payload is None:
+        return None
+
+    return hdr[:1].decode("ascii", errors="replace"), payload
 
 
-def _read_startup(sock: socket.socket) -> dict | None:
+def _read_startup(sock: socket.socket, deadline: Deadline | None = None) -> dict | None:
     """
     Read the initial startup message (no tag byte).
 
     Returns parsed parameters dict or None on error.
     Special key ``__ssl`` is set if the client sent an SSLRequest.
     """
-    hdr = b""
-    while len(hdr) < 4:
-        chunk = sock.recv(4 - len(hdr))
-        if not chunk:
-            return None
-        hdr += chunk
+    deadline = deadline or Deadline()
+    hdr = recv_exact(sock, 4, deadline)
+    if hdr is None:
+        return None
 
     length = struct.unpack("!I", hdr)[0] - 4
     if length < 4 or length > 10_000:
         return None
 
-    payload = b""
-    while len(payload) < length:
-        chunk = sock.recv(length - len(payload))
-        if not chunk:
-            return None
-        payload += chunk
+    payload = recv_exact(sock, length, deadline)
+    if payload is None:
+        return None
 
     protocol_version = struct.unpack("!I", payload[:4])[0]
 
@@ -306,71 +305,34 @@ class PostgreSQLHoneypot:
         self._server_socket: socket.socket | None = None
         self._stop_event = threading.Event()
         self._conn_counter = 0
-        self._host_ip = self._detect_host_ip()
-
-    @staticmethod
-    def _detect_host_ip() -> str:
-        """Return the IP that inet_server_addr() should report.
-
-        Prefers the PUBLIC_IP env var (explicit override), then queries
-        ipify for the real public IP.  Falls back to a generic private
-        address rather than using the default-route interface (which in
-        Docker returns the container bridge IP, e.g. 172.18.0.2).
-        """
-        import os
-        import requests as _req
-        public = os.getenv("PUBLIC_IP", "")
-        if public:
-            return public
-        try:
-            resp = _req.get("https://api.ipify.org?format=json", timeout=5)
-            resp.raise_for_status()
-            ip = resp.json().get("ip")
-            if ip:
-                return ip
-        except Exception:
-            pass
-        return "10.0.0.1"
+        self._counter_lock = threading.Lock()
+        self.bound = threading.Event()
+        # inet_server_addr() must report the address the client connected
+        # to.  PUBLIC_IP overrides it (NAT); there is no internet lookup,
+        # which both announced the deployment and returned a WAN address
+        # that cannot match what a LAN attacker connected to.
+        self._configured_ip = os.getenv("PUBLIC_IP", "")
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     def run(self) -> None:
-        self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_socket.settimeout(1.0)
-
         try:
-            self._server_socket.bind(("0.0.0.0", self.port))
-            self._server_socket.listen(5)
-            logger.info("PostgreSQL honeypot listening on port %d", self.port)
+            self._server_socket = bind_tcp(self.port)
         except OSError as exc:
             logger.error("PostgreSQL honeypot could not bind port %d: %s", self.port, exc)
             return
+        logger.info("PostgreSQL honeypot listening on port %d", self.port)
+        self.bound.set()
+        accept_loop(self._server_socket, self._stop_event, "postgresql",
+                    self.connection_throttler, self._accept_client)
 
-        while not self._stop_event.is_set():
-            try:
-                client, addr = self._server_socket.accept()
-                if self.connection_throttler and (
-                    self.connection_throttler.is_blocked(addr[0], "postgresql")
-                    or not self.connection_throttler.track_connect(addr[0], "postgresql")
-                ):
-                    client.close()
-                    continue
-                self._conn_counter += 1
-                t = threading.Thread(
-                    target=self._handle_client,
-                    args=(client, addr, self._conn_counter),
-                    daemon=True,
-                )
-                t.start()
-            except socket.timeout:
-                continue
-            except OSError:
-                if not self._stop_event.is_set():
-                    logger.exception("PostgreSQL accept error")
-                break
+    def _accept_client(self, client_sock: socket.socket, addr: tuple) -> None:
+        with self._counter_lock:
+            self._conn_counter = (self._conn_counter + 1) & 0x7FFFFFFF
+            conn_id = self._conn_counter
+        self._handle_client(client_sock, addr, conn_id)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -391,26 +353,27 @@ class PostgreSQLHoneypot:
         ctx = self.app.app_context() if self.app else None
         if ctx:
             ctx.push()
+        deadline = Deadline()
         try:
-            client_sock.settimeout(60)
-            server_addr = self._host_ip
+            deadline.apply(client_sock)
+            server_addr = local_address(client_sock, self._configured_ip)
 
             # Read startup message
-            params = _read_startup(client_sock)
+            params = _read_startup(client_sock, deadline)
             if params is None:
                 return
 
             # Handle SSLRequest -- decline and read the real startup
             if params.get("__ssl"):
                 client_sock.sendall(b"N")  # deny SSL
-                params = _read_startup(client_sock)
+                params = _read_startup(client_sock, deadline)
                 if params is None:
                     return
 
             # Handle GSSENCRequest -- decline and read the real startup
             if params.get("__gssenc"):
                 client_sock.sendall(b"N")
-                params = _read_startup(client_sock)
+                params = _read_startup(client_sock, deadline)
                 if params is None:
                     return
 
@@ -425,20 +388,17 @@ class PostgreSQLHoneypot:
             # Read password message (tag 'p') with a short timeout so scanners
             # that don't send a password still get the version info.
             password = ""
-            prev_timeout = client_sock.gettimeout()
-            client_sock.settimeout(5)
             try:
-                result = _read_message(client_sock)
+                result = _read_message(client_sock, deadline, idle=5)
                 if result and result[0] == "p":
                     password = result[1].rstrip(b"\x00").decode("utf-8", errors="replace")
             except (socket.timeout, OSError):
                 pass
-            finally:
-                client_sock.settimeout(prev_timeout)
+            deadline.apply(client_sock)
 
             # Log credential attempt
             if self.event_processor:
-                self.event_processor.process_event({
+                safe_process_event(self.event_processor, {
                     "event_type": "authentication",
                     "protocol": "postgresql",
                     "source_ip": addr[0],
@@ -485,9 +445,10 @@ class PostgreSQLHoneypot:
 
             # Command phase
             while not self._stop_event.is_set():
-                result = _read_message(client_sock)
+                result = _read_message(client_sock, deadline)
                 if result is None:
                     break
+                deadline.apply(client_sock)
 
                 tag, payload = result
 
@@ -500,7 +461,7 @@ class PostgreSQLHoneypot:
                     cmd_time = datetime.now(timezone.utc)
 
                     if self.event_processor:
-                        self.event_processor.process_event({
+                        safe_process_event(self.event_processor, {
                             "event_type": "query",
                             "protocol": "postgresql",
                             "source_ip": addr[0],
