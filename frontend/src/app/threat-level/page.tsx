@@ -10,6 +10,7 @@ import {
   Flame,
   Activity,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '@/stores/useStore';
 import { formatNumber } from '@/utils/formatters';
 import clsx from 'clsx';
@@ -104,11 +105,19 @@ function FactorCard({
 }
 
 export default function ThreatLevelPage() {
-  const { dashboardSummary, dashboardLoading, fetchDashboard } = useStore();
+  const { dashboardSummary, dashboardLoading, fetchDashboard } = useStore(
+    useShallow((s) => ({
+      dashboardSummary: s.dashboardSummary,
+      dashboardLoading: s.dashboardLoading,
+      fetchDashboard: s.fetchDashboard,
+    }))
+  );
 
+  // No argument: keep the timeline window selected on the dashboard rather
+  // than resetting the shared dashboard slice to 24h.
   useEffect(() => {
-    fetchDashboard();
-    const interval = setInterval(() => fetchDashboard(), 30000);
+    void fetchDashboard();
+    const interval = setInterval(() => void fetchDashboard(), 30000);
     return () => clearInterval(interval);
   }, [fetchDashboard]);
 

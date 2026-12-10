@@ -6,14 +6,15 @@ import {
   ChevronLeft,
   ChevronRight,
 } from 'lucide-react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '@/stores/useStore';
 import ProtocolBadge from '@/components/ui/ProtocolBadge';
 import { formatDuration, formatRelativeTime } from '@/utils/formatters';
 import { useUrlFilters } from '@/utils/useUrlFilters';
+import { PROTOCOLS } from '@/lib/constants';
 import clsx from 'clsx';
-
-const PROTOCOLS = ['ssh', 'http', 'https', 'telnet', 'ftp', 'mysql', 'postgresql', 'dns', 'smb', 'rdp'];
 
 const statusConfig: Record<string, { bg: string; text: string; dot: string }> = {
   active: {
@@ -47,7 +48,17 @@ export default function SessionsList({ pathProtocol }: SessionsListProps) {
     sessionsLoading,
     sessionsError,
     fetchSessions,
-  } = useStore();
+  } = useStore(
+    useShallow((s) => ({
+      sessions: s.sessions,
+      sessionsTotal: s.sessionsTotal,
+      sessionsPage: s.sessionsPage,
+      sessionsPages: s.sessionsPages,
+      sessionsLoading: s.sessionsLoading,
+      sessionsError: s.sessionsError,
+      fetchSessions: s.fetchSessions,
+    }))
+  );
 
   const router = useRouter();
   const { getParam, setParam } = useUrlFilters();
@@ -107,6 +118,7 @@ export default function SessionsList({ pathProtocol }: SessionsListProps) {
           value={filterProtocol}
           onChange={(e) => handleProtocolChange(e.target.value)}
           className="select-field text-sm"
+          aria-label="Protocol"
         >
           <option value="">All protocols</option>
           {PROTOCOLS.map((p) => (
@@ -119,6 +131,7 @@ export default function SessionsList({ pathProtocol }: SessionsListProps) {
           value={filterStatus}
           onChange={(e) => handleStatusChange(e.target.value)}
           className="select-field text-sm"
+          aria-label="Status"
         >
           <option value="">All statuses</option>
           <option value="active">Active</option>
@@ -154,10 +167,10 @@ export default function SessionsList({ pathProtocol }: SessionsListProps) {
               statusConfig[session.status] || statusConfig.completed;
 
             return (
-              <div
+              <Link
                 key={session.id}
-                className="card-hover p-4 cursor-pointer"
-                onClick={() => router.push(`/sessions/${session.id}`)}
+                href={`/sessions/${encodeURIComponent(session.id)}`}
+                className="card-hover p-4 block"
               >
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-4">
@@ -199,9 +212,9 @@ export default function SessionsList({ pathProtocol }: SessionsListProps) {
                       </div>
                     </div>
                   </div>
-                  <ChevronRight className="w-5 h-5 text-gray-600" />
+                  <ChevronRight className="w-5 h-5 text-gray-600" aria-hidden="true" />
                 </div>
-              </div>
+              </Link>
             );
           })}
         </div>

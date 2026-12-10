@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect } from 'react';
 import Link from 'next/link';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Zap,
   Activity,
@@ -24,8 +25,6 @@ import {
   LabelList,
 } from 'recharts';
 import MetricsCard from '@/components/ui/MetricsCard';
-import SeverityBadge from '@/components/ui/SeverityBadge';
-import ProtocolBadge from '@/components/ui/ProtocolBadge';
 import EventFeed from '@/components/shared/EventFeed';
 import { useStore } from '@/stores/useStore';
 import { formatDate, formatNumber, formatRelativeTime } from '@/utils/formatters';
@@ -75,19 +74,28 @@ export default function DashboardPage() {
     dashboardLoading,
     dashboardError,
     fetchDashboard,
-  } = useStore();
-
-  const [timelineHours, setTimelineHours] = useState(24);
+    timelineHours,
+  } = useStore(
+    useShallow((s) => ({
+      dashboardSummary: s.dashboardSummary,
+      dashboardTimeline: s.dashboardTimeline,
+      dashboardLoading: s.dashboardLoading,
+      dashboardError: s.dashboardError,
+      fetchDashboard: s.fetchDashboard,
+      // The selected window lives in the store so the nav "refresh" click
+      // and the poll below reload the same window the user picked.
+      timelineHours: s.dashboardHours,
+    }))
+  );
 
   useEffect(() => {
-    fetchDashboard(timelineHours);
-
+    // No argument: load (and keep polling) the currently selected window.
+    void fetchDashboard();
     const interval = setInterval(() => {
-      fetchDashboard(timelineHours);
+      void fetchDashboard();
     }, 30000);
-
     return () => clearInterval(interval);
-  }, [fetchDashboard, timelineHours]);
+  }, [fetchDashboard]);
 
   const summary = dashboardSummary;
   const initialLoading = dashboardLoading && !summary;
@@ -111,11 +119,14 @@ export default function DashboardPage() {
           </p>
         </div>
         <div className="flex items-center gap-2 text-sm">
-          <span className="text-gray-500">Timeline:</span>
+          <span className="text-gray-500" id="dashboard-timeline-label">Timeline:</span>
           {[6, 12, 24, 48].map((h) => (
             <button
+              type="button"
               key={h}
-              onClick={() => setTimelineHours(h)}
+              onClick={() => void fetchDashboard(h)}
+              aria-pressed={timelineHours === h}
+              aria-describedby="dashboard-timeline-label"
               className={
                 timelineHours === h
                   ? 'px-3 py-1 rounded-md bg-amber-500/20 text-amber-400 border border-amber-500/30 font-medium'
@@ -126,12 +137,14 @@ export default function DashboardPage() {
             </button>
           ))}
           <button
-            onClick={() => fetchDashboard(timelineHours)}
+            type="button"
+            onClick={() => void fetchDashboard()}
             disabled={dashboardLoading}
             className="p-1.5 rounded-md text-gray-500 hover:text-gray-300 hover:bg-[#1c1c28] border border-[#2a2a3a] transition-colors disabled:opacity-50"
             title="Refresh"
+            aria-label="Refresh dashboard"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${dashboardLoading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${dashboardLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
           </button>
         </div>
       </div>

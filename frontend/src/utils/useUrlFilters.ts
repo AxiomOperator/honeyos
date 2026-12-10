@@ -1,7 +1,7 @@
 'use client';
 
 import { useSearchParams, useRouter, usePathname } from 'next/navigation';
-import { useCallback } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 /**
  * Sync filter state with URL query parameters so filters
@@ -52,4 +52,47 @@ export function useUrlFilters() {
   );
 
   return { searchParams, getParam, setParam, clearParams };
+}
+
+/**
+ * A text input bound to one query param, written to the URL only after the
+ * user pauses typing for `delayMs`. The input keeps its own state, so
+ * keystrokes are never lost to the asynchronous URL update, and one request
+ * goes out per pause instead of one per keystroke.
+ *
+ * Returns [value, setValue]. Changes to the param from elsewhere (back and
+ * forward, "Clear all") flow back into the input.
+ */
+export function useDebouncedUrlParam(
+  key: string,
+  delayMs: number = 300
+): [string, (value: string) => void] {
+  const { getParam, setParam } = useUrlFilters();
+  const urlValue = getParam(key);
+
+  const [value, setValue] = useState(urlValue);
+  // The URL value last seen, and the last value this hook itself wrote.
+  const [seenUrlValue, setSeenUrlValue] = useState(urlValue);
+  const [committed, setCommitted] = useState(urlValue);
+
+  // Adjust state during render (not in an effect) when the URL moves.
+  if (urlValue !== seenUrlValue) {
+    setSeenUrlValue(urlValue);
+    // Our own commit arriving back is not news; anything else is.
+    if (urlValue !== committed) {
+      setValue(urlValue);
+      setCommitted(urlValue);
+    }
+  }
+
+  useEffect(() => {
+    if (value === urlValue) return;
+    const timer = setTimeout(() => {
+      setCommitted(value);
+      setParam(key, value);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [value, urlValue, key, delayMs, setParam]);
+
+  return [value, setValue];
 }

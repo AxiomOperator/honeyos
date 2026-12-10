@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useId, useState, useCallback } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Globe,
   Shield,
@@ -29,12 +30,15 @@ import {
   getBannerComparison,
 } from '@/lib/api';
 import type {
-  DeclaredPort,
   PerimeterScan,
   BannerComparison,
 } from '@/lib/api';
 import { formatDate, formatRelativeTime } from '@/utils/formatters';
 import clsx from 'clsx';
+
+function messageOf(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
 
 export default function NetworkPage() {
   const {
@@ -43,18 +47,33 @@ export default function NetworkPage() {
     declaredPorts,
     declaredPortsLoading,
     censysSnapshot,
-    censysLoading,
     fetchPerimeterStatus,
     fetchDeclaredPorts,
     fetchCensysSnapshot,
-  } = useStore();
-  const readOnly = useStore((s) => s.readOnly);
+    readOnly,
+  } = useStore(
+    useShallow((s) => ({
+      perimeterStatus: s.perimeterStatus,
+      perimeterStatusLoading: s.perimeterStatusLoading,
+      declaredPorts: s.declaredPorts,
+      declaredPortsLoading: s.declaredPortsLoading,
+      censysSnapshot: s.censysSnapshot,
+      fetchPerimeterStatus: s.fetchPerimeterStatus,
+      fetchDeclaredPorts: s.fetchDeclaredPorts,
+      fetchCensysSnapshot: s.fetchCensysSnapshot,
+      readOnly: s.readOnly,
+    }))
+  );
 
   // Port management
   const [newPort, setNewPort] = useState('');
   const [newLabel, setNewLabel] = useState('');
   const [addingPort, setAddingPort] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  // Errors from add/remove/sync, shown above the declared-ports table.
+  const [portsError, setPortsError] = useState<string | null>(null);
+  const portInputId = useId();
+  const labelInputId = useId();
 
   // Scan state
   const [scanning, setScanning] = useState(false);
@@ -95,38 +114,51 @@ export default function NetworkPage() {
   const handleAddPort = async (e: React.FormEvent) => {
     e.preventDefault();
     const portNum = parseInt(newPort, 10);
-    if (!portNum || !newLabel.trim()) return;
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      setPortsError('Port must be a number from 1 to 65535');
+      return;
+    }
+    if (!newLabel.trim()) {
+      setPortsError('Enter a label for the port');
+      return;
+    }
 
     setAddingPort(true);
+    setPortsError(null);
     try {
       await addDeclaredPort({ port: portNum, label: newLabel.trim() });
       setNewPort('');
       setNewLabel('');
-      fetchDeclaredPorts();
-      fetchPerimeterStatus();
-    } catch {
-      // handled by UI
+      void fetchDeclaredPorts();
+      void fetchPerimeterStatus();
+    } catch (err) {
+      setPortsError(messageOf(err, 'Failed to add port'));
     } finally {
       setAddingPort(false);
     }
   };
 
   const handleRemovePort = async (id: number) => {
+    setPortsError(null);
     try {
       await removeDeclaredPort(id);
-      fetchDeclaredPorts();
-      fetchPerimeterStatus();
-    } catch {
-      // handled by UI
+      void fetchDeclaredPorts();
+      void fetchPerimeterStatus();
+    } catch (err) {
+      // e.g. 403 when the port is managed by a honeypot
+      setPortsError(messageOf(err, 'Failed to remove port'));
     }
   };
 
   const handleSync = async () => {
     setSyncing(true);
+    setPortsError(null);
     try {
       await syncDeclaredPorts();
-      fetchDeclaredPorts();
-      fetchPerimeterStatus();
+      void fetchDeclaredPorts();
+      void fetchPerimeterStatus();
+    } catch (err) {
+      setPortsError(messageOf(err, 'Failed to sync ports from honeypots'));
     } finally {
       setSyncing(false);
     }
@@ -586,16 +618,22 @@ export default function NetworkPage() {
             Declared Ports
           </h3>
           <button
+            type="button"
             onClick={handleSync}
             disabled={readOnly || syncing}
             className="btn-secondary flex items-center gap-1.5 text-xs disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <RefreshCw className={clsx('w-3.5 h-3.5', syncing && 'animate-spin')} />
+            <RefreshCw className={clsx('w-3.5 h-3.5', syncing && 'animate-spin')} aria-hidden="true" />
             Sync from Honeypots
           </button>
         </div>
 
         <div className="p-5">
+          {portsError && (
+            <p role="alert" className="mb-4 text-sm text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">
+              {portsError}
+            </p>
+          )}
           {declaredPortsLoading && declaredPorts.length === 0 ? (
             <div className="text-center py-6">
               <div className="inline-block w-5 h-5 border-2 border-amber-500/30 border-t-amber-500 rounded-full animate-spin" />
@@ -636,12 +674,14 @@ export default function NetworkPage() {
                     <td className="py-2.5 text-right">
                       {dp.source === 'user' && (
                         <button
+                          type="button"
                           onClick={() => handleRemovePort(dp.id)}
                           disabled={readOnly}
                           className="text-gray-600 hover:text-red-400 transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-gray-600"
                           title="Remove"
+                          aria-label={`Remove port ${dp.port} (${dp.label})`}
                         >
-                          <Trash2 className="w-4 h-4" />
+                          <Trash2 className="w-4 h-4" aria-hidden="true" />
                         </button>
                       )}
                     </td>
@@ -654,8 +694,9 @@ export default function NetworkPage() {
           {/* Add port form */}
           <form onSubmit={handleAddPort} className="flex items-end gap-3 mt-4 pt-4 border-t border-[#2a2a3a]">
             <div className="w-28">
-              <label className="label-text">Port</label>
+              <label htmlFor={portInputId} className="label-text">Port</label>
               <input
+                id={portInputId}
                 type="number"
                 value={newPort}
                 onChange={(e) => setNewPort(e.target.value)}
@@ -668,8 +709,9 @@ export default function NetworkPage() {
               />
             </div>
             <div className="flex-1">
-              <label className="label-text">Label</label>
+              <label htmlFor={labelInputId} className="label-text">Label</label>
               <input
+                id={labelInputId}
                 type="text"
                 value={newLabel}
                 onChange={(e) => setNewLabel(e.target.value)}

@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useParams } from 'next/navigation';
 import {
   ArrowLeft,
   ShieldBan,
@@ -11,6 +12,7 @@ import SeverityBadge from '@/components/ui/SeverityBadge';
 import { formatDate, formatRelativeTime, formatNumber } from '@/utils/formatters';
 import { getAttacker, getAttackerEvents } from '@/lib/api';
 import type { Event, Attacker } from '@/lib/api';
+import { formatEventType } from '@/lib/constants';
 import clsx from 'clsx';
 
 function countryFlag(code?: string | null): string {
@@ -55,35 +57,67 @@ function DetailRow({
   );
 }
 
-export default function AttackerDetailPage({
-  params,
-}: {
-  params: { ip: string };
-}) {
+interface Loaded<T> {
+  ip: string;
+  data: T | null;
+  error: string | null;
+}
+
+export default function AttackerDetailPage() {
+  // Next 16 passes `params` to pages as a Promise; reading it synchronously
+  // yields undefined. useParams() is the client-component way to get it.
+  const params = useParams<{ ip: string }>();
   const ip = decodeURIComponent(params.ip);
-  const [attacker, setAttacker] = useState<Attacker | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const [events, setEvents] = useState<Event[]>([]);
-  const [eventsLoading, setEventsLoading] = useState(true);
+  const [attackerResult, setAttackerResult] = useState<Loaded<Attacker> | null>(null);
+  const [eventsResult, setEventsResult] = useState<Loaded<Event[]> | null>(null);
 
   useEffect(() => {
-    setLoading(true);
-    setError(null);
+    let cancelled = false;
     getAttacker(ip)
-      .then((data) => setAttacker(data))
-      .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load attacker'))
-      .finally(() => setLoading(false));
+      .then((data) => {
+        if (!cancelled) setAttackerResult({ ip, data, error: null });
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setAttackerResult({
+            ip,
+            data: null,
+            error: err instanceof Error ? err.message : 'Failed to load attacker',
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [ip]);
 
   useEffect(() => {
-    setEventsLoading(true);
+    let cancelled = false;
     getAttackerEvents(ip, { per_page: 10 })
-      .then((data) => setEvents(data.items || []))
-      .catch(() => {})
-      .finally(() => setEventsLoading(false));
+      .then((data) => {
+        if (!cancelled) setEventsResult({ ip, data: data.items || [], error: null });
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setEventsResult({
+            ip,
+            data: null,
+            error: err instanceof Error ? err.message : 'Failed to load events',
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [ip]);
+
+  // Results for a different IP are stale: still loading this one.
+  const loading = !attackerResult || attackerResult.ip !== ip;
+  const attacker = loading ? null : attackerResult.data;
+  const error = loading ? null : attackerResult.error;
+  const eventsLoading = !eventsResult || eventsResult.ip !== ip;
+  const events = (!eventsLoading && eventsResult.data) || [];
+  const eventsError = eventsLoading ? null : eventsResult.error;
 
   if (loading) {
     return (
@@ -227,6 +261,10 @@ export default function AttackerDetailPage({
                 <div className="inline-block w-5 h-5 border-2 border-amber-500/30 border-t-amber-500 rounded-full animate-spin" />
                 <p className="mt-2 text-xs text-gray-500">Loading events...</p>
               </div>
+            ) : eventsError ? (
+              <div role="alert" className="p-6 text-center text-sm text-red-400">
+                {eventsError}
+              </div>
             ) : events.length === 0 ? (
               <div className="p-6 text-center text-sm text-gray-600">
                 No events found
@@ -236,7 +274,7 @@ export default function AttackerDetailPage({
                 {events.map((event) => (
                   <Link
                     key={event.id}
-                    href={`/events?event=${event.id}`}
+                    href={`/events?event=${encodeURIComponent(event.id)}`}
                     className="px-4 py-3 flex items-center gap-3 hover:bg-[#1c1c28] transition-colors block"
                   >
                     <div className="flex-1 min-w-0">
@@ -248,7 +286,7 @@ export default function AttackerDetailPage({
                         <SeverityBadge severity={event.severity} />
                       </div>
                       <p className="text-sm text-gray-400 truncate">
-                        {event.event_type.replace(/_/g, ' ')}
+                        {formatEventType(event.event_type)}
                         {event.destination_port ? ` :${event.destination_port}` : ''}
                       </p>
                     </div>

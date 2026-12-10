@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Settings,
   Server,
@@ -81,8 +82,14 @@ function SectionCard({ section }: { section: SettingsSection }) {
 }
 
 export default function SettingsPage() {
-  const { settings, settingsLoading, settingsError, fetchSettings } =
-    useStore();
+  const { settings, settingsLoading, settingsError, fetchSettings } = useStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      settingsLoading: s.settingsLoading,
+      settingsError: s.settingsError,
+      fetchSettings: s.fetchSettings,
+    }))
+  );
 
   useEffect(() => {
     fetchSettings();
@@ -173,12 +180,16 @@ export default function SettingsPage() {
 // ---------------------------------------------------------------------------
 
 function CanaryWebhookSection() {
+  const readOnly = useStore((s) => s.readOnly);
   const [info, setInfo] = useState<CanaryWebhookInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
+    // The URL embeds the per-install secret that authenticates canary
+    // triggers; read-only (demo) viewers must not be able to forge them.
+    if (readOnly) return;
     let active = true;
     fetchCanaryWebhook()
       .then((data) => {
@@ -193,7 +204,7 @@ function CanaryWebhookSection() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [readOnly]);
 
   const handleCopy = async () => {
     if (!info?.webhook_url) return;
@@ -218,7 +229,11 @@ function CanaryWebhookSection() {
         triggers appear here as critical events.
       </p>
 
-      {loading ? (
+      {readOnly ? (
+        <p className="text-sm text-amber-400/80 bg-amber-500/5 border border-amber-500/20 rounded-lg px-3 py-2">
+          The webhook URL contains a secret and is hidden in read-only mode.
+        </p>
+      ) : loading ? (
         <div className="text-sm text-gray-500">Loading…</div>
       ) : error ? (
         <div className="flex items-center gap-2 text-sm text-red-400">
@@ -272,6 +287,7 @@ function ChangePasswordSection() {
     success: boolean;
     message: string;
   } | null>(null);
+  const ids = { current: useId(), next: useId(), confirm: useId() };
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -316,10 +332,12 @@ function ChangePasswordSection() {
       )}
       <form onSubmit={handleChangePassword} className="space-y-4 max-w-md">
         <div>
-          <label className="block text-sm font-medium text-gray-400 mb-1.5">
+          <label htmlFor={ids.current} className="block text-sm font-medium text-gray-400 mb-1.5">
             Current Password
           </label>
           <input
+            id={ids.current}
+            autoComplete="current-password"
             type="password"
             value={currentPassword}
             onChange={(e) => setCurrentPassword(e.target.value)}
@@ -329,10 +347,12 @@ function ChangePasswordSection() {
           />
         </div>
         <div>
-          <label className="block text-sm font-medium text-gray-400 mb-1.5">
+          <label htmlFor={ids.next} className="block text-sm font-medium text-gray-400 mb-1.5">
             New Password
           </label>
           <input
+            id={ids.next}
+            autoComplete="new-password"
             type="password"
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
@@ -342,10 +362,12 @@ function ChangePasswordSection() {
           />
         </div>
         <div>
-          <label className="block text-sm font-medium text-gray-400 mb-1.5">
+          <label htmlFor={ids.confirm} className="block text-sm font-medium text-gray-400 mb-1.5">
             Confirm New Password
           </label>
           <input
+            id={ids.confirm}
+            autoComplete="new-password"
             type="password"
             value={confirmPassword}
             onChange={(e) => setConfirmPassword(e.target.value)}
