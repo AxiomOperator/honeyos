@@ -1,0 +1,98 @@
+name: Container
+
+# Builds the real image for amd64 and arm64 (the Raspberry Pi), starts it with
+# docker-compose.yml's hardening, checks it is healthy, then attacks it with
+# real tools (integration/run.py).  A container that only fails at start-up
+# -- a dropped capability, a missing binary -- passes every unit test; this is
+# the job that catches it.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  container-smoke:
+    name: container-smoke (${{ matrix.arch }})
+    # Native runners for both architectures: the same image the Pi runs, built
+    # and started without QEMU emulation (docker-build.yml uses the same pair).
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            wait: 240
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            wait: 420
+    env:
+      HONEYOS_IMAGE: honeyos-ci:latest
+      TOOLS_IMAGE: honeyos-integration:latest
+      CI_WAIT_SECONDS: ${{ matrix.wait }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the HoneyOS image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          tags: ${{ env.HONEYOS_IMAGE }}
+          cache-from: type=gha,scope=honeyos-container-${{ matrix.arch }}
+          cache-to: type=gha,scope=honeyos-container-${{ matrix.arch }},mode=max
+
+      - name: Start it with docker-compose.yml's hardening
+        run: bash integration/ci.sh up
+
+      - name: Smoke checks (health, dashboard, API, no errors logged)
+        run: bash integration/ci.sh check
+
+      - name: Build the attacker tools image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: integration
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          tags: ${{ env.TOOLS_IMAGE }}
+          cache-from: type=gha,scope=honeyos-integration-${{ matrix.arch }}
+          cache-to: type=gha,scope=honeyos-integration-${{ matrix.arch }},mode=max
+
+      - name: Integration suite (real attacker tools)
+        run: bash integration/ci.sh test
+
+      - name: Upload the integration report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-report-${{ matrix.arch }}
+          path: /tmp/honeyos-ci/report/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Container logs
+        if: failure()
+        run: bash integration/ci.sh logs
+
+      - name: Tear down
+        if: always()
+        run: bash integration/ci.sh down

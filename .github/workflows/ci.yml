@@ -18,12 +18,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -50,7 +50,7 @@ jobs:
       # The Python the published image runs. Keep the three in step: this,
       # backend/Dockerfile, and the runtime stage of the root Dockerfile.
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15'
 
@@ -65,25 +65,5 @@ jobs:
           DATABASE_URL: sqlite://
         run: python -m pytest tests/ -v
 
-  # Proves the image itself still builds on a pull request, base images
-  # included. Skipped when docker-build.yml calls this workflow, because that
-  # workflow builds the real image straight afterwards.
-  image-build:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build image without pushing
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          push: false
-          cache-from: type=gha,scope=honeyos-pr
-          cache-to: type=gha,scope=honeyos-pr,mode=max
+# The image itself is built, started with docker-compose.yml's hardening and
+# attacked with real tools by container.yml (job: container-smoke).

@@ -40,12 +40,13 @@ updates:
         patterns:
           - "*"
 
-  # The node and python base images.
+  # The node and python base images, and the integration tools image.
   - package-ecosystem: docker
     directories:
       - /
       - /frontend
       - /backend
+      - /integration
     schedule:
       interval: weekly
       day: monday

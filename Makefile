@@ -1,5 +1,5 @@
 .PHONY: help setup build dev dev-detached prod stop clean logs status \
-	setup-token test-backend test-frontend test shell db-backup pi-build
+	setup-token test-backend test-frontend test shell db-backup pi-build update
 
 DEV_COMPOSE := docker compose -f docker-compose.dev.yml
 
@@ -71,6 +71,31 @@ db-backup: ## Consistent online backup of the SQLite database into ./data/backup
 		dst = sqlite3.connect(sys.argv[1]); src.backup(dst); dst.close(); src.close(); \
 		print('Backed up to', sys.argv[1])" \
 		/data/backups/honeyos-$$(date +%Y%m%d_%H%M%S).db
+
+.PHONY: integration integration-local
+
+# Attack a running HoneyOS with real tools (integration/run.py) and check it
+# recorded everything. Runs from the tools image on the host network.
+#   make integration TARGET=192.0.2.10 ADMIN_PASSWORD=...   (set-up install)
+#   make integration TARGET=192.0.2.10 SETUP_TOKEN=...      (fresh install)
+# The attacks are recorded as real events on that install.
+integration: ## Attack a running HoneyOS with real tools: TARGET=host [ADMIN_PASSWORD=|SETUP_TOKEN=] [PORT_MODE=] [ONLY=]
+	@test -n "$(TARGET)" || { echo "usage: make integration TARGET=<host> [ADMIN_PASSWORD=...|SETUP_TOKEN=...] [PORT_MODE=standard|internal] [ONLY=check,...]"; exit 2; }
+	docker build -t honeyos-integration integration/
+	@docker run --rm --network host \
+		-e TARGET="$(TARGET)" -e PORT_MODE="$(or $(PORT_MODE),standard)" \
+		-e ADMIN_PASSWORD="$(ADMIN_PASSWORD)" -e SETUP_TOKEN="$(SETUP_TOKEN)" \
+		-e ONLY="$(ONLY)" -e API_URL="$(or $(API_URL),https://$(TARGET):7778)" \
+		honeyos-integration
+
+integration-local: ## Build the image, start a throwaway copy as CI does, smoke-check and attack it
+	docker build -t honeyos-ci:latest .
+	docker build -t honeyos-integration integration/
+	bash integration/ci.sh up && bash integration/ci.sh check && bash integration/ci.sh test; \
+		status=$$?; bash integration/ci.sh down; exit $$status
+
+update: ## Back up, update, rebuild, check health; roll back if unhealthy
+	bash bin/update.sh
 
 pi-build: ## Build ARM64 Docker image for Raspberry Pi
 	docker buildx build --platform linux/arm64 -t honeyos:pi .

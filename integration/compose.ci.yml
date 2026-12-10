@@ -1,0 +1,24 @@
+# Override for docker-compose.yml used by integration/ci.sh.
+#
+# Keeps every hardening setting of docker-compose.yml (user switch, cap_drop,
+# no-new-privileges, limits) and changes only what a CI runner or a second
+# copy beside a real install needs:
+#   - run the image ci.sh built instead of building again;
+#   - its own container name, so it never clashes with a real "honeyos";
+#   - publish only the dashboard and API, on loopback.  The honeypots are
+#     attacked from the compose network instead: the standard ports (22, 53,
+#     ...) are often taken on a runner or a host that already runs HoneyOS;
+#   - its own env file and data directory outside the checkout, so a run
+#     never touches a real install's .env or ./data.
+services:
+  honeyos:
+    image: ${HONEYOS_IMAGE:-honeyos-ci:latest}
+    pull_policy: never
+    container_name: ${CI_CONTAINER_NAME:-honeyos-ci}
+    env_file: !override
+      - ${CI_ENV_FILE:-/tmp/honeyos-ci/ci.env}
+    volumes: !override
+      - ${CI_DATA_DIR:-/tmp/honeyos-ci/data}:/data
+    ports: !override
+      - "127.0.0.1:${CI_DASHBOARD_PORT:-7777}:7777"
+      - "127.0.0.1:${CI_API_PORT:-7778}:7778"
