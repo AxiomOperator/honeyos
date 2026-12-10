@@ -256,11 +256,21 @@ SSH_OPTS = [
 def ssh_login_exec(api: Api) -> str:
     user, pw, marker = f"{RUN}ssh", f"Pw-{RUN}", f"mark-{RUN}"
     rc_seen = []
-    # A honeypot may reject the first few passwords on purpose (like a real
-    # server being guessed at), so keep trying with fresh connections.
-    for _ in range(8):
-        r = run(["sshpass", "-p", pw, "ssh", *SSH_OPTS, "-p", str(PORTS["ssh"]),
-                 f"{user}@{TARGET}", f"uname -a; echo {marker}"], timeout=40)
+    # The login policy accepts attempt N (2-4) on a connection, like a
+    # server being guessed at, so answer every password prompt on the same
+    # connection the way a brute-forcer does.  sshpass gives up at the
+    # second prompt, so ssh reads the password from an askpass script.
+    askpass = os.path.join(tempfile.mkdtemp(), "askpass.sh")
+    with open(askpass, "w") as fh:
+        fh.write(f"#!/bin/sh\necho '{pw}'\n")
+    os.chmod(askpass, 0o700)
+    env = {**os.environ, "SSH_ASKPASS": askpass, "SSH_ASKPASS_REQUIRE": "force",
+           "DISPLAY": ":0"}
+    for _ in range(3):
+        # ssh keeps the first value given for an option: this overrides SSH_OPTS.
+        r = run(["setsid", "ssh", "-o", "NumberOfPasswordPrompts=6", *SSH_OPTS,
+                 "-p", str(PORTS["ssh"]), f"{user}@{TARGET}",
+                 f"uname -a; echo {marker}"], timeout=60, env=env)
         rc_seen.append(r.returncode)
         if r.returncode == 0:
             break
@@ -294,26 +304,45 @@ def ssh_hydra(api: Api) -> str:
 # FTP
 # ---------------------------------------------------------------------------
 
-@check("ftp_login_list", "curl FTP login and directory listing")
+def _ftp_login(user: str, pw: str) -> tuple[ftplib.FTP, int]:
+    """Log in, repeating USER/PASS on one connection until accepted (the
+    login policy accepts attempt 2-4).  Returns the session and the number
+    of attempts it took."""
+    ftp = ftplib.FTP()
+    ftp.connect(TARGET, PORTS["ftp"], timeout=15)
+    last = None
+    for attempt in range(1, 7):
+        try:
+            ftp.login(user, pw)
+            return ftp, attempt
+        except ftplib.error_perm as exc:
+            last = exc
+    ftp.close()
+    raise AssertionError(f"FTP login never accepted in 6 attempts: {last}")
+
+
+@check("ftp_login_list", "FTP login (retrying on one connection) and PASV directory listing")
 def ftp_login_list(api: Api) -> str:
     user, pw = f"{RUN}ftp", f"Ftp-{RUN}"
-    r = run(["curl", "-sS", "--max-time", "30", "--list-only",
-             f"ftp://{user}:{pw}@{TARGET}:{PORTS['ftp']}/"], timeout=45)
+    ftp, attempts = _ftp_login(user, pw)
+    try:
+        listing = ftp.nlst()
+    finally:
+        try:
+            ftp.quit()
+        except Exception:
+            ftp.close()
     auths = api.wait_for(lambda e: details(e).get("username") == user, "ftp", "authentication")
-    require(auths, f"no FTP auth event: curl rc={r.returncode} {tail(r.stderr)}")
-    require(details(auths[0]).get("password") == pw,
+    require(auths, "no FTP auth event")
+    require(all(details(a).get("password") == pw for a in auths),
             f"FTP password not captured exactly: {details(auths[0])}")
-    require(r.returncode == 0, f"login captured, but the listing failed (PASV?): "
-                               f"curl rc={r.returncode} {tail(r.stderr)}")
-    listing = [line for line in r.stdout.splitlines() if line.strip()]
-    return f"credentials captured; listing returned {len(listing)} entr(y/ies)"
+    return (f"credentials captured ({len(auths)} attempt event(s), accepted on attempt "
+            f"{attempts}); listing returned {len(listing)} entr(y/ies)")
 
 
 @check("ftp_bounce_refused", "FTP PORT bounce to another host is refused and logged")
 def ftp_bounce_refused(api: Api) -> str:
-    ftp = ftplib.FTP()
-    ftp.connect(TARGET, PORTS["ftp"], timeout=15)
-    ftp.login(f"{RUN}bnc", "anything")
+    ftp, _ = _ftp_login(f"{RUN}bnc", "anything")
     try:
         reply = ftp.sendcmd("PORT 10,0,0,5,30,82")  # 10.0.0.5:7762
     except ftplib.error_perm as exc:
@@ -369,17 +398,23 @@ def telnet_crlf_login(api: Api) -> str:
     user, pw = f"{RUN}tel", f"Tel-{RUN}"
     with socket.create_connection((TARGET, PORTS["telnet"]), timeout=15) as s:
         _read_until(s, (b"login:",))
-        s.sendall(user.encode() + b"\r\n")
-        _read_until(s, (b"assword:",))
-        s.sendall(pw.encode() + b"\r\n")
-        _read_until(s, (b"$ ", b"# ", b"> "))
+        # The login policy accepts attempt 2-4: keep answering the prompts.
+        for _ in range(6):
+            s.sendall(user.encode() + b"\r\n")
+            _read_until(s, (b"assword:",))
+            s.sendall(pw.encode() + b"\r\n")
+            got = _read_until(s, (b"$ ", b"# ", b"> ", b"login:"))
+            if not got.rstrip().endswith(b"login:"):
+                break
+        else:
+            raise AssertionError("telnet login never accepted in 6 attempts")
         s.sendall(b"uname -a\r\n")
         time.sleep(1)
         s.sendall(b"exit\r\n")
     auths = api.wait_for(lambda e: details(e).get("username") == user, "telnet", "authentication")
     require(auths, "no Telnet authentication event")
-    got = details(auths[0]).get("password")
-    require(got == pw, f"password captured as {got!r}, sent {pw!r}")
+    got = {details(a).get("password") for a in auths}
+    require(got == {pw}, f"password captured as {got!r}, sent {pw!r}")
     cmds = api.wait_for(lambda e: "uname -a" in str(details(e).get("command", "")),
                         "telnet", "command")
     require(cmds, "the command after login was not recorded")
@@ -520,7 +555,7 @@ def rdp_nla(api: Api) -> str:
         if hashes:
             d = details(hashes[0])
             require(d.get("auth_method") == "CredSSP", f"unexpected auth_method: {d}")
-            return f"NetNTLMv{d.get('ntlm_version', '?')} hash captured on attempt {attempt}"
+            return f"{d.get('ntlm_version', 'NetNTLM')} hash captured on attempt {attempt}"
     raise AssertionError(f"no NTLM hash captured over NLA after 2 attempts: rc={r.returncode} "
                          f"{tail(r.stdout + r.stderr)}")
 

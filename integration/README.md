@@ -7,11 +7,11 @@ password. This suite does.
 
 | Check | Tool | Passes when |
 |---|---|---|
-| `ssh_login_exec` | `sshpass` + `ssh` | the password and an `ssh host cmd` command are both recorded |
+| `ssh_login_exec` | `ssh` (askpass answers every prompt on one connection) | the password and an `ssh host cmd` command are both recorded |
 | `ssh_hydra`, `ftp_hydra` | `hydra` | the brute-force attempts are recorded |
-| `ftp_login_list` | `curl` | the FTP login is captured and a PASV listing works |
+| `ftp_login_list` | `ftplib` (USER/PASS repeated on one connection) | the FTP login is captured and a PASV listing works |
 | `ftp_bounce_refused` | `ftplib` | `PORT` to another host gets a 5xx reply and an `ftp_bounce_attempt` event |
-| `telnet_crlf_login` | socket, CR LF line endings | the exact password and the next command are recorded |
+| `telnet_crlf_login` | socket, CR LF line endings, retries at the login prompt | the exact password and the next command are recorded |
 | `mysql_client_login` | `mariadb` client | the login is recorded |
 | `postgresql_client_login` | `psql` | the username and cleartext password are recorded |
 | `smb_smbclient`, `smb_impacket` | `smbclient`, impacket | a NetNTLM hash in hashcat format is recorded |
@@ -21,6 +21,10 @@ password. This suite does.
 | `http_methods`, `https_methods` | `curl` | GET, POST, HEAD and OPTIONS are all answered and logged |
 | `nmap_no_honeyos_fingerprint` | `nmap -sV`, `ssl-cert`, `banner` | no banner or certificate names HoneyOS |
 | `nmap_parallel_not_blocked` | default parallel `nmap -sV`, then a rescan | no port shows `tcpwrapped`, and the scanner is not blocked |
+
+The honeypot runs with its default login policy (SSH, Telnet and FTP accept
+the 2nd to 4th attempt on a connection), so the login checks keep trying on
+the same connection, as a brute-forcer does.
 
 Each run uses its own usernames (`it<random>…`), so a check only ever matches
 the events it caused. The noisy checks (hydra, nmap) run last.
