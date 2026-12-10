@@ -128,6 +128,8 @@ class TestFraming:
             assert c.read_line().startswith("230")
         finally:
             c.close()
+        # The reply is sent before the event is recorded, so wait for it.
+        assert wait_for(lambda: processor.of_type("authentication"))
         auth = processor.of_type("authentication")[-1]
         assert auth["details"] == {"username": "alice", "password": "s3cret"}
 
