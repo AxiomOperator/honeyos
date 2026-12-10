@@ -6,8 +6,13 @@ services:
     container_name: honeyos
     restart: unless-stopped
     ports:
-      - "7777:7777"   # Frontend (HTTPS)
-      - "7778:7778"   # Backend API (HTTPS)
+      # Dashboard (7777) and API (7778). DASHBOARD_BIND picks the host
+      # address they listen on: 0.0.0.0 (default) for every interface, or a
+      # management IP / 127.0.0.1 to keep them away from the network the
+      # honeypots face. A password is always required; on first start the
+      # logs print the one-time setup token needed to create it.
+      - "${DASHBOARD_BIND:-0.0.0.0}:7777:7777"   # Frontend (HTTPS)
+      - "${DASHBOARD_BIND:-0.0.0.0}:7778:7778"   # Backend API (HTTPS)
       - "7779:7779"   # Canarytokens webhook listener
       # Honeypot ports - map standard ports to internal high ports
       # Attackers scanning the network see real service ports
@@ -31,3 +36,19 @@ services:
       - DATABASE_URL=sqlite:////data/honeyos.db
       - TLS_CERT=${TLS_CERT:-internal}
       - TLS_KEY=${TLS_KEY:-}
+    # Hardening. The container starts as root only long enough for start.sh
+    # to hand /data to the unprivileged "honeyos" user (CHOWN, FOWNER) and
+    # switch to it (SETUID, SETGID); every service runs unprivileged on
+    # ports above 1024, so nothing else is needed.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${HONEYOS_MEM_LIMIT:-1g}
+    pids_limit: 512
+    stop_grace_period: 30s

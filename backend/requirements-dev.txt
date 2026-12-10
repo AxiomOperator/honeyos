@@ -1,0 +1,4 @@
+# Test tooling: installed by CI and for local runs, never in the image.
+-r requirements.txt
+pytest==9.2.0
+pytest-cov==7.1.0

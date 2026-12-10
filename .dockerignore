@@ -1,11 +1,30 @@
+# Patterns are anchored at the build context root, so each one that can
+# also occur in a subdirectory (backend/.env, backend/honeyos.db after a
+# local run) needs a **/ variant: those files hold the admin password hash,
+# captured data and secrets, and must never be baked into an image.
 node_modules
 **/node_modules
 .next
 **/.next
 __pycache__
+**/__pycache__
 *.pyc
+**/*.pyc
+.pytest_cache
+**/.pytest_cache
 .git
+.claude
 .env
+.env.*
+**/.env
+**/.env.*
+!.env.example
 data/
+**/data/*.db*
 backups/
 *.db
+*.db-*
+**/*.db
+**/*.db-*
+*.sqlite*
+**/*.sqlite*
