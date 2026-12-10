@@ -115,3 +115,76 @@ class TestUpdateAlert:
             content_type="application/json",
         )
         assert resp.status_code == 404
+
+
+class TestSecretMasking:
+    SECRET_CONFIG = {
+        "smtp_password": "hunter2",
+        "webhook_url": "https://hooks.slack.com/services/T0/B0/XYZ",
+        "url": "https://user:pw@hooks.example.com/api/token123?key=abc",
+        "headers": {"Authorization": "Bearer s3cr3t", "Content-Type": "application/json"},
+        "to_addresses": ["soc@example.com"],
+    }
+
+    def test_list_masks_secrets(self, client, app):
+        _seed_alert(app, config=json.dumps(self.SECRET_CONFIG))
+        body = client.get("/api/alerts").get_data(as_text=True)
+        for secret in ("hunter2", "XYZ", "token123", "abc", "Bearer s3cr3t", "pw@"):
+            assert secret not in body
+        cfg = client.get("/api/alerts").get_json()[0]["config"]
+        assert cfg["url"].startswith("https://hooks.example.com/")
+        assert cfg["to_addresses"] == ["soc@example.com"]
+
+    def test_create_response_masks_secrets(self, client):
+        resp = client.post("/api/alerts", json={
+            "name": "A", "alert_type": "email", "config": {"smtp_password": "hunter2"},
+        })
+        assert resp.status_code == 201
+        assert "hunter2" not in resp.get_data(as_text=True)
+
+    def test_echoed_mask_keeps_stored_secret(self, client, app):
+        aid = _seed_alert(app, config=json.dumps(self.SECRET_CONFIG))
+        masked = client.get("/api/alerts").get_json()[0]["config"]
+        masked["to_addresses"] = ["new@example.com"]
+        resp = client.put(f"/api/alerts/{aid}", json={"config": masked})
+        assert resp.status_code == 200
+        with app.app_context():
+            stored = json.loads(db.session.get(Alert, aid).config)
+        assert stored["smtp_password"] == "hunter2"
+        assert stored["webhook_url"] == self.SECRET_CONFIG["webhook_url"]
+        assert stored["url"] == self.SECRET_CONFIG["url"]
+        assert stored["headers"]["Authorization"] == "Bearer s3cr3t"
+        assert stored["to_addresses"] == ["new@example.com"]
+
+    def test_new_secret_replaces_stored(self, client, app):
+        aid = _seed_alert(app, config=json.dumps(self.SECRET_CONFIG))
+        client.put(f"/api/alerts/{aid}", json={"config": {"smtp_password": "new-pass"}})
+        with app.app_context():
+            stored = json.loads(db.session.get(Alert, aid).config)
+        assert stored["smtp_password"] == "new-pass"
+
+    def test_plain_url_left_visible(self):
+        from api.alerts import mask_config
+
+        assert mask_config({"url": "https://hooks.example.com"})["url"] == "https://hooks.example.com"
+
+    def test_rejects_non_object_config(self, client):
+        resp = client.post("/api/alerts", json={"name": "A", "alert_type": "x", "config": "nope"})
+        assert resp.status_code == 400
+
+
+class TestTestAlert:
+    def test_uses_app_settings_as_attributes(self, client, app, monkeypatch):
+        """The .env SMTP/Slack defaults must reach AlertService."""
+        seen = {}
+
+        def fake_send(self, alert, event):
+            seen["slack"] = getattr(self.config, "SLACK_WEBHOOK_URL", None)
+            return True
+
+        monkeypatch.setattr("services.alert_service.AlertService.send_alert", fake_send)
+        app.config["SLACK_WEBHOOK_URL"] = "https://hooks.slack.com/services/env"
+        aid = _seed_alert(app, alert_type="slack", config=json.dumps({}))
+        resp = client.post(f"/api/alerts/{aid}/test")
+        assert resp.status_code == 200
+        assert seen["slack"] == "https://hooks.slack.com/services/env"

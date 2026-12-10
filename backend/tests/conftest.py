@@ -10,12 +10,17 @@ _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
 
+import secrets
+
 import pytest
 from flask import Flask
-from flask_cors import CORS
-from flask_socketio import SocketIO
+from werkzeug.security import generate_password_hash
 
-from models import db
+from models import AuthSession, SystemConfig, db
+
+
+TEST_SETUP_TOKEN = "test-setup-token"
+ADMIN_PASSWORD = "admin-test-password"
 
 
 class TestConfig:
@@ -24,6 +29,10 @@ class TestConfig:
     SECRET_KEY = "test-secret"
     DEBUG = False
     READ_ONLY = False
+    READ_ONLY_PASSWORD = ""
+    SETUP_TOKEN = TEST_SETUP_TOKEN
+    CORS_ORIGINS = ""
+    FRONTEND_PORT = 7777
     DATABASE_URL = "sqlite://"
     SQLALCHEMY_DATABASE_URI = "sqlite://"
     SQLALCHEMY_TRACK_MODIFICATIONS = False
@@ -76,44 +85,12 @@ class TestConfig:
 
 
 def _create_test_app(config_class=TestConfig) -> Flask:
-    """Build a lightweight Flask app with all blueprints but no listeners."""
-    application = Flask(__name__)
-    application.config.from_object(config_class)
+    """Build the real application (blueprints, auth/CORS/read-only guards,
+    migrations, seeding) without starting any listener or background
+    thread."""
+    from app import create_app
 
-    db.init_app(application)
-    CORS(application)
-    SocketIO().init_app(application, async_mode="threading")
-
-    # Register blueprints
-    from api.events import events_bp
-    from api.sessions import sessions_bp
-    from api.honeypots import honeypots_bp
-    from api.alerts import alerts_bp
-    from api.network_scans import network_scans_bp
-    from api.dashboard import dashboard_bp
-    from api.config import config_bp
-    from api.attackers import attackers_bp
-    from api.credentials import credentials_bp
-    from api.auth import auth_bp
-    from api.throttle import throttle_bp
-    from api.perimeter import perimeter_bp
-    from api.webhooks import webhooks_bp
-
-    for bp in (
-        events_bp, sessions_bp, honeypots_bp, alerts_bp,
-        network_scans_bp, dashboard_bp, config_bp, attackers_bp,
-        credentials_bp, auth_bp, throttle_bp, perimeter_bp, webhooks_bp,
-    ):
-        application.register_blueprint(bp)
-
-    # Health endpoint
-    from flask import jsonify
-
-    @application.route("/health", methods=["GET"])
-    def health():
-        return jsonify({"status": "healthy", "service": "honeyos-backend"})
-
-    return application
+    return create_app(config_class, start_services=False)
 
 
 @pytest.fixture(scope="session")
@@ -121,6 +98,8 @@ def app():
     """Session-scoped Flask application for tests."""
     application = _create_test_app()
     with application.app_context():
+        # create_app seeded defaults; start every test from empty tables.
+        db.drop_all()
         db.create_all()
     yield application
 
@@ -136,7 +115,57 @@ def db_session(app):
         db.create_all()
 
 
+@pytest.fixture(autouse=True)
+def _reset_login_throttle():
+    from api.auth import login_throttle
+
+    login_throttle.reset()
+    yield
+    login_throttle.reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_app_config(app):
+    """Undo per-test changes to app.config (e.g. READ_ONLY)."""
+    saved = dict(app.config)
+    yield
+    app.config.clear()
+    app.config.update(saved)
+
+
+@pytest.fixture(scope="session")
+def admin_password_hash() -> str:
+    """Hash ADMIN_PASSWORD once: password hashing is deliberately slow."""
+    return generate_password_hash(ADMIN_PASSWORD)
+
+
+def create_admin(app, password_hash: str) -> str:
+    """Configure the admin password and return a valid session token."""
+    from api.auth import hash_token
+
+    token = secrets.token_hex(32)
+    with app.app_context():
+        db.session.add(SystemConfig(
+            key="admin_password_hash", value=password_hash,
+            description="", config_type="string",
+        ))
+        db.session.add(AuthSession(token=hash_token(token)))
+        db.session.commit()
+    return token
+
+
 @pytest.fixture()
-def client(app):
-    """Flask test client."""
+def client(app, admin_password_hash):
+    """Flask test client logged in as the admin."""
+    from api.auth import SESSION_COOKIE_NAME
+
+    token = create_admin(app, admin_password_hash)
+    test_client = app.test_client()
+    test_client.set_cookie(SESSION_COOKIE_NAME, token)
+    return test_client
+
+
+@pytest.fixture()
+def anon_client(app):
+    """Flask test client for a fresh install: no admin, no session."""
     return app.test_client()

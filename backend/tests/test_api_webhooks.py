@@ -50,6 +50,19 @@ class TestWebhookSecret:
         with app.app_context():
             assert get_webhook_secret() in body["webhook_url"]
 
+    def test_info_endpoint_hides_secret_in_read_only_mode(self, app, client):
+        app.config["READ_ONLY"] = True
+        resp = client.get("/api/webhooks/canarytokens")
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body["webhook_url"] is None
+        assert body["hidden"] is True
+        with app.app_context():
+            assert get_webhook_secret() not in resp.get_data(as_text=True)
+
+    def test_info_endpoint_requires_auth(self, anon_client):
+        assert anon_client.get("/api/webhooks/canarytokens").status_code == 401
+
 
 class TestCanarytokenTrigger:
     def test_valid_trigger_creates_critical_event(self, app):

@@ -2,18 +2,20 @@
 HoneyOS -- Main Flask application entry point.
 
 Run directly:   python app.py
-Via gunicorn:    gunicorn -k eventlet -w 1 app:app
+Via gunicorn:    gunicorn --worker-class gthread -w 1 --threads 16 app:app
+
+``app:app`` is built lazily on first access (see ``__getattr__`` at the end
+of this module), so importing ``create_app`` -- e.g. from the tests -- does
+not start honeypot listeners.
 """
 
 import json
 import logging
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 from flask import Flask, jsonify, request
-from flask_cors import CORS
-from flask_socketio import SocketIO
 
 # ---------------------------------------------------------------------------
 # Ensure the backend directory is on sys.path so that ``models``, ``services``
@@ -42,22 +44,163 @@ logger = logging.getLogger("honeyos")
 # App factory-ish (but we also expose a module-level ``app`` for gunicorn)
 # ---------------------------------------------------------------------------
 
-socketio = SocketIO()
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Paths reachable without a session.  Before an admin exists these are the
+# only paths that work at all.
+AUTH_ALLOWLIST = frozenset({
+    "/health", "/api/auth/status", "/api/auth/setup",
+    "/api/auth/login", "/api/auth/logout",
+})
+
+# Writes still allowed in read-only (demo) mode.
+READ_ONLY_ALLOWLIST = frozenset({"/api/auth/setup", "/api/auth/login", "/api/auth/logout"})
 
 
-def create_app(config_class=Config) -> Flask:
-    """Create and configure the Flask application."""
+def _setting(application: Flask, name: str, default: str = "") -> str:
+    """Read a setting from the app config, falling back to the environment."""
+    value = application.config.get(name)
+    if value is None or value == "":
+        value = os.getenv(name, default)
+    return str(value)
+
+
+def _host_and_port(netloc_or_url: str, default_scheme: str = "http") -> tuple[str | None, int | None]:
+    """Split ``https://h:1`` or ``h:1`` into (lower-case host, port)."""
+    text = netloc_or_url if "//" in netloc_or_url else f"//{netloc_or_url}"
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return None, None
+    scheme = parts.scheme or default_scheme
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (parts.hostname or None), port
+
+
+def origin_allowed(origin: str, request_host: str, extra_origins: set[str],
+                   dashboard_ports: set[int]) -> bool:
+    """Decide whether a browser Origin may call the API with credentials.
+
+    Allowed: origins listed in CORS_ORIGINS, the API's own origin, and the
+    dashboard served from the same host the API was reached on (dashboard
+    port only -- another service on the same host is not trusted).
+    """
+    origin = origin.strip().rstrip("/")
+    if not origin or origin == "null":
+        return False
+    if origin in extra_origins:
+        return True
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    o_host, o_port = _host_and_port(origin)
+    r_host, r_port = _host_and_port(request_host, default_scheme=parts.scheme)
+    if not o_host or o_host != r_host:
+        return False
+    return o_port == r_port or o_port in dashboard_ports
+
+
+def _register_security(application: Flask) -> None:
+    """CORS allow-list, cross-origin write refusal, auth and read-only guard."""
+    from api.auth import SESSION_COOKIE_NAME, has_admin, is_authenticated
+
+    extra_origins = {
+        o.strip().rstrip("/")
+        for o in _setting(application, "CORS_ORIGINS").split(",")
+        if o.strip()
+    }
+    dashboard_ports = {int(_setting(application, "FRONTEND_PORT", "7777"))}
+
+    def _allowed(origin: str) -> bool:
+        return origin_allowed(origin, request.host, extra_origins, dashboard_ports)
+
+    @application.before_request
+    def refuse_cross_origin_writes():
+        # Browsers send Origin on every cross-origin request; a write from
+        # an origin we don't trust is a CSRF attempt.  Non-browser clients
+        # (curl, scripts) send no Origin and are judged by auth alone.
+        if request.method in _SAFE_METHODS:
+            return None
+        origin = request.headers.get("Origin")
+        if origin and not _allowed(origin):
+            return jsonify({
+                "error": "forbidden_origin",
+                "message": "Cross-origin request refused",
+            }), 403
+        return None
+
+    @application.before_request
+    def check_auth():
+        if request.method == "OPTIONS":
+            return None
+        if request.path in AUTH_ALLOWLIST:
+            return None
+        if not has_admin():
+            return jsonify({
+                "error": "setup_required",
+                "message": "No admin password is set. Complete setup with the "
+                           "setup token from the HoneyOS logs.",
+            }), 401
+        if not is_authenticated(request.cookies.get(SESSION_COOKIE_NAME)):
+            return jsonify({
+                "error": "unauthorized",
+                "message": "Authentication required",
+            }), 401
+        return None
+
+    @application.before_request
+    def check_read_only():
+        if not application.config.get("READ_ONLY", False):
+            return None
+        if request.method in _SAFE_METHODS:
+            return None
+        if request.path in READ_ONLY_ALLOWLIST:
+            return None
+        return jsonify({
+            "error": "read_only",
+            "message": "This instance is in read-only mode",
+        }), 403
+
+    @application.after_request
+    def add_cors_headers(response):
+        origin = request.headers.get("Origin")
+        if not origin or not request.path.startswith("/api/"):
+            return response
+        response.vary.add("Origin")
+        if not _allowed(origin):
+            return response
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        if request.method == "OPTIONS":
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Setup-Token"
+            response.headers["Access-Control-Max-Age"] = "600"
+        return response
+
+
+def create_app(config_class=Config, start_services: bool = True) -> Flask:
+    """Create and configure the Flask application.
+
+    With ``start_services=False`` the app is fully configured (blueprints,
+    security hooks, schema, seed data) but no honeypot listener, webhook
+    server or background thread is started -- used by the tests.
+    """
     application = Flask(__name__)
     application.config.from_object(config_class)
 
-    # Trust X-Forwarded-* headers from Caddy (TLS termination proxy)
+    # Trust X-Forwarded-Proto/-For from Caddy (TLS termination proxy).  Caddy
+    # overwrites X-Forwarded-For with the real peer address, so the login
+    # throttle sees the client's IP rather than 127.0.0.1.
     from werkzeug.middleware.proxy_fix import ProxyFix
-    application.wsgi_app = ProxyFix(application.wsgi_app, x_proto=1)
+    application.wsgi_app = ProxyFix(application.wsgi_app, x_proto=1, x_for=1)
 
     # --- Extensions -------------------------------------------------------
     db.init_app(application)
-    CORS(application, resources={r"/api/*": {"origins": r".*"}}, supports_credentials=True)
-    socketio.init_app(application, cors_allowed_origins=r".*", async_mode="threading")
 
     # --- Blueprints -------------------------------------------------------
     from api.events import events_bp
@@ -69,7 +212,7 @@ def create_app(config_class=Config) -> Flask:
     from api.config import config_bp
     from api.attackers import attackers_bp
     from api.credentials import credentials_bp
-    from api.auth import auth_bp, has_admin, is_authenticated, SESSION_COOKIE_NAME
+    from api.auth import auth_bp, log_setup_token
     from api.throttle import throttle_bp
     from api.perimeter import perimeter_bp
     from api.webhooks import webhooks_bp
@@ -88,56 +231,13 @@ def create_app(config_class=Config) -> Flask:
     application.register_blueprint(perimeter_bp)
     application.register_blueprint(webhooks_bp)
 
-    # --- Auth middleware --------------------------------------------------
-    AUTH_ALLOWLIST = {"/health", "/api/auth/status", "/api/auth/setup",
-                     "/api/auth/login", "/api/auth/logout"}
-
-    @application.before_request
-    def check_auth():
-        if request.method == "OPTIONS":
-            return None
-        if request.path in AUTH_ALLOWLIST:
-            return None
-        if not has_admin():
-            return None
-        cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
-        if not is_authenticated(cookie_token):
-            return jsonify({
-                "error": "unauthorized",
-                "message": "Authentication required",
-            }), 401
-
-    # --- Read-only guard --------------------------------------------------
-    READ_ONLY_ALLOWLIST = {"/api/auth/setup", "/api/auth/login", "/api/auth/logout"}
-
-    @application.before_request
-    def check_read_only():
-        if not Config.READ_ONLY:
-            return None
-        if request.method in ("GET", "HEAD", "OPTIONS"):
-            return None
-        if request.path in READ_ONLY_ALLOWLIST:
-            return None
-        if request.path.endswith("/identify-malware"):
-            return None
-        return jsonify({
-            "error": "read_only",
-            "message": "This instance is in read-only mode",
-        }), 403
+    # --- CORS, CSRF, auth and read-only guards ------------------------------
+    _register_security(application)
 
     # --- Health check -----------------------------------------------------
     @application.route("/health", methods=["GET"])
     def health():
         return jsonify({"status": "healthy", "service": "honeyos-backend"})
-
-    # --- SocketIO events --------------------------------------------------
-    @socketio.on("connect")
-    def handle_connect():
-        logger.debug("SocketIO client connected")
-
-    @socketio.on("disconnect")
-    def handle_disconnect():
-        logger.debug("SocketIO client disconnected")
 
     # --- Database initialisation ------------------------------------------
     with application.app_context():
@@ -156,6 +256,10 @@ def create_app(config_class=Config) -> Flask:
         db.create_all()
         _run_migrations()
         _seed_defaults()
+        log_setup_token()
+
+    if not start_services:
+        return application
 
     # --- Start honeypot listeners -----------------------------------------
     from services.event_processor import EventProcessor
@@ -398,7 +502,19 @@ def _seed_defaults() -> None:
 # Module-level app for ``gunicorn app:app``
 # ---------------------------------------------------------------------------
 
-app = create_app()
+_app: Flask | None = None
+
+
+def __getattr__(name: str):
+    """Build ``app`` on first access (PEP 562), so ``gunicorn app:app`` works
+    while a plain ``import app`` has no side effects."""
+    global _app
+    if name == "app":
+        if _app is None:
+            _app = create_app()
+        return _app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # ---------------------------------------------------------------------------
 # Direct execution
@@ -406,11 +522,10 @@ app = create_app()
 
 if __name__ == "__main__":
     logger.info("Starting HoneyOS backend on %s:%d", Config.BIND_HOST, Config.API_PORT)
-    socketio.run(
-        app,
+    create_app().run(
         host=Config.BIND_HOST,
         port=Config.API_PORT,
         debug=Config.DEBUG,
         use_reloader=False,
-        allow_unsafe_werkzeug=True,
+        threaded=True,
     )

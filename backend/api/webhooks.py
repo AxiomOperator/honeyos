@@ -12,7 +12,7 @@ canarytokens.org.
 import logging
 import secrets
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 
 from config import Config
 from models import SystemConfig, db
@@ -78,6 +78,16 @@ def canarytokens_info():
     """Show the URL to paste into canarytokens.org (admin dashboard use)."""
     if not Config.WEBHOOK_ENABLED:
         return jsonify({"enabled": False, "webhook_url": None})
+
+    # In read-only (public demo) mode the login password is published, so
+    # the path secret would let any visitor forge critical canary events.
+    if current_app.config.get("READ_ONLY", False):
+        return jsonify({
+            "enabled": True,
+            "port": Config.WEBHOOK_PORT,
+            "webhook_url": None,
+            "hidden": True,
+        })
 
     secret = get_webhook_secret()
     if Config.WEBHOOK_PUBLIC_URL:

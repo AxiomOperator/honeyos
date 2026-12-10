@@ -17,7 +17,10 @@ config_bp = Blueprint("config", __name__)
 _start_time = time.time()
 
 # Keys whose values should be masked in the response
-_SENSITIVE_KEYS = {"SECRET_KEY", "SMTP_PASSWORD", "SLACK_WEBHOOK_URL", "CENSYS_API_TOKEN"}
+_SENSITIVE_KEYS = {
+    "SECRET_KEY", "SMTP_PASSWORD", "SLACK_WEBHOOK_URL", "CENSYS_API_TOKEN",
+    "ABUSECH_API_KEY", "CANARY_AWS_SECRET_ACCESS_KEY", "SETUP_TOKEN",
+}
 
 _MASK = "\u2022" * 8  # ••••••••
 
@@ -68,6 +71,7 @@ _SECTIONS = [
             ("POSTGRESQL_HONEYPOT_PORT", "PostgreSQL", "int"),
             ("DNS_HONEYPOT_PORT", "DNS", "int"),
             ("SMB_HONEYPOT_PORT", "SMB", "int"),
+            ("RDP_HONEYPOT_PORT", "RDP", "int"),
         ],
     },
     {
@@ -83,6 +87,7 @@ _SECTIONS = [
             ("POSTGRESQL_EXTERNAL_PORT", "PostgreSQL", "int"),
             ("DNS_EXTERNAL_PORT", "DNS", "int"),
             ("SMB_EXTERNAL_PORT", "SMB", "int"),
+            ("RDP_EXTERNAL_PORT", "RDP", "int"),
         ],
     },
     {
