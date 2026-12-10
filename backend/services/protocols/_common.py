@@ -134,7 +134,7 @@ class LineReader:
         while True:
             idx = self._buf.find(b"\n")
             if idx >= 0:
-                line = bytes(self._buf[:idx])
+                line = bytes(self._buf[:min(idx, self.max_line)])
                 del self._buf[:idx + 1]
                 if self._discarding:
                     self._discarding = False

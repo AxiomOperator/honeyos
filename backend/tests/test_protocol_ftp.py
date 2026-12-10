@@ -213,17 +213,11 @@ class TestPasvAddress:
         assert hp._pasv_address == "10.20.30.40"
 
     @patch.dict(os.environ, {"FTP_PASV_ADDRESS": "", "PUBLIC_IP": ""}, clear=False)
-    @patch.object(FTPHoneypot, "_detect_public_ip", return_value="99.88.77.66")
-    def test_ipify_fallback(self, mock_detect):
-        hp = FTPHoneypot(port=2121)
-        assert hp._pasv_address == "99.88.77.66"
-        mock_detect.assert_called_once()
-
-    @patch.dict(os.environ, {"FTP_PASV_ADDRESS": "", "PUBLIC_IP": ""}, clear=False)
-    @patch.object(FTPHoneypot, "_detect_public_ip", return_value="")
-    def test_empty_when_all_fail(self, mock_detect):
-        hp = FTPHoneypot(port=2121)
-        # Will be empty — PASV handler falls back to socket local address
+    def test_no_internet_lookup_by_default(self):
+        with patch("requests.get") as mock_get:
+            hp = FTPHoneypot(port=2121)
+        mock_get.assert_not_called()
+        # Empty: the PASV handler uses the address the client connected to.
         assert hp._pasv_address == ""
 
 
