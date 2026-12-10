@@ -10,6 +10,29 @@ CERT_FILE = os.path.join(CERT_DIR, "honeyos-selfsigned.pem")
 KEY_FILE = os.path.join(CERT_DIR, "honeyos-selfsigned.key")
 
 
+def _common_name() -> str:
+    """Certificate common name: ``TLS_CERT_CN`` if set, else ``localhost``."""
+    return os.environ.get("TLS_CERT_CN", "").strip() or "localhost"
+
+
+def _names_honeyos(cert_path: str) -> bool:
+    """Return True if an existing certificate names HoneyOS (old versions did)."""
+    try:
+        with open(cert_path, "rb") as fh:
+            from cryptography import x509
+
+            cert = x509.load_pem_x509_certificate(fh.read())
+    except (OSError, ValueError):
+        return True  # unreadable: regenerate it
+    text = cert.subject.rfc4514_string() + cert.issuer.rfc4514_string()
+    try:
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        text += " ".join(san.value.get_values_for_type(x509.DNSName))
+    except x509.ExtensionNotFound:
+        pass
+    return "honeyos" in text.lower()
+
+
 def ensure_self_signed_cert() -> tuple[str, str]:
     """Generate a self-signed certificate if one doesn't already exist.
 
@@ -17,7 +40,7 @@ def ensure_self_signed_cert() -> tuple[str, str]:
     (already a transitive dependency via paramiko) so we don't need
     the openssl CLI in the container.
     """
-    if os.path.isfile(CERT_FILE) and os.path.isfile(KEY_FILE):
+    if os.path.isfile(CERT_FILE) and os.path.isfile(KEY_FILE) and not _names_honeyos(CERT_FILE):
         return CERT_FILE, KEY_FILE
 
     import datetime
@@ -32,9 +55,10 @@ def ensure_self_signed_cert() -> tuple[str, str]:
     logger.info("Generating self-signed TLS certificate in %s", CERT_DIR)
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    # A neutral subject: a certificate naming HoneyOS gives the honeypot away.
+    common_name = _common_name()
     subject = issuer = x509.Name([
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "HoneyOS"),
-        x509.NameAttribute(NameOID.COMMON_NAME, "HoneyOS"),
+        x509.NameAttribute(NameOID.COMMON_NAME, common_name),
     ])
     cert = (
         x509.CertificateBuilder()
@@ -49,9 +73,7 @@ def ensure_self_signed_cert() -> tuple[str, str]:
         )
         .add_extension(
             x509.SubjectAlternativeName([
-                x509.DNSName("localhost"),
-                x509.DNSName("honeyos"),
-                x509.DNSName("honeyos.local"),
+                *[x509.DNSName(n) for n in sorted({"localhost", common_name})],
                 x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")),
             ]),
             critical=False,

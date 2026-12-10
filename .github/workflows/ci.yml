@@ -45,8 +45,6 @@ jobs:
 
       - name: Build frontend
         working-directory: ./frontend
-        env:
-          NEXT_PUBLIC_API_URL: ${{ vars.NEXT_PUBLIC_API_URL }}
         run: npm run build
 
       # The Python the published image runs. Keep the three in step: this,
