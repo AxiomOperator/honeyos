@@ -42,11 +42,11 @@ setup_token() {
 }
 
 cmd_up() {
-    # Leave the data directory for Docker to create (root-owned), as it is on
-    # an install made by install.sh / setup-pi.sh.  start.sh cannot create
-    # /data/certs in a /data owned by another host user: compose drops
-    # CAP_DAC_OVERRIDE, so root in the container gets no write access there.
-    mkdir -p "$CI_WORK_DIR"
+    # Create the data directory as the runner's own (non-root) user on
+    # purpose: start.sh must take it over even though compose drops
+    # CAP_DAC_OVERRIDE.  That once crash-looped the container, so CI keeps
+    # exercising it.
+    mkdir -p "$CI_WORK_DIR" "$CI_DATA_DIR"
     if [ ! -f "$CI_ENV_FILE" ]; then
         {
             echo "SECRET_KEY=$(openssl rand -hex 32)"

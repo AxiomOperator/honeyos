@@ -15,16 +15,15 @@ password. This suite does.
 | `mysql_client_login` | `mariadb` client | the login is recorded |
 | `postgresql_client_login` | `psql` | the username and cleartext password are recorded |
 | `smb_smbclient`, `smb_impacket` | `smbclient`, impacket | a NetNTLM hash in hashcat format is recorded |
-| `rdp_default`, `rdp_tls` | `xfreerdp` | the RDP credentials are recorded |
-| `rdp_nla` | `xfreerdp /sec:nla` | expected to fail (XFAIL): the honeypot has no CredSSP |
-| `rdp_standard_security` | `xfreerdp /sec:rdp` | XFAIL while the certificate signature isn't valid |
+| `rdp_default`, `rdp_tls`, `rdp_standard_security` | `xfreerdp` | the plaintext RDP password is recorded |
+| `rdp_nla` | `xfreerdp /sec:nla` | a NetNTLMv2 hash is recorded via CredSSP (a second attempt is allowed: with `RDP_NLA_MODE=fallback` the first is offered TLS) |
 | `dns_*` | `dig`, raw UDP | A queries are answered; AXFR over UDP is empty and truncated; AXFR over TCP works; ANY over UDP gets a single answer |
 | `http_methods`, `https_methods` | `curl` | GET, POST, HEAD and OPTIONS are all answered and logged |
 | `nmap_no_honeyos_fingerprint` | `nmap -sV`, `ssl-cert`, `banner` | no banner or certificate names HoneyOS |
+| `nmap_parallel_not_blocked` | default parallel `nmap -sV`, then a rescan | no port shows `tcpwrapped`, and the scanner is not blocked |
 
 Each run uses its own usernames (`it<random>…`), so a check only ever matches
-the events it caused. The noisy checks (hydra, nmap) run last, so a throttle
-block they trigger can't hide the quieter checks' events.
+the events it caused. The noisy checks (hydra, nmap) run last.
 
 ## Against a real install
 

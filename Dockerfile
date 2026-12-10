@@ -79,7 +79,9 @@ RUN mkdir -p /data /data/certs /app/frontend/.next/cache \
 # Startup and health scripts
 COPY start.sh /app/start.sh
 COPY bin/healthcheck.py /app/healthcheck.py
-RUN chmod +x /app/start.sh
+# Strip CRs too: a CRLF checkout (Windows) would otherwise give a
+# "/bin/bash\r" shebang and "exec /app/start.sh: no such file or directory".
+RUN sed -i 's/\r$//' /app/start.sh /app/healthcheck.py && chmod +x /app/start.sh
 
 ENV DATABASE_URL=sqlite:////data/honeyos.db
 ENV FLASK_ENV=production

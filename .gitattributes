@@ -1,0 +1,20 @@
+# Files that run inside Linux containers or on the Pi must keep LF line
+# endings even in a Windows checkout (core.autocrlf=true): a CRLF shebang
+# makes the kernel look for "/bin/bash\r", and the container fails with
+# "exec /app/start.sh: no such file or directory".
+* text=auto
+*.sh text eol=lf
+start.sh text eol=lf
+bin/* text eol=lf
+integration/* text eol=lf
+Dockerfile* text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Makefile text eol=lf
+.env.example text eol=lf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.ico binary
+*.gz binary

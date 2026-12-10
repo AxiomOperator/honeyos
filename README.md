@@ -16,8 +16,13 @@ When an attacker compromises a device on your network, they scan for other targe
 
 **Key Capabilities**:
 - Catches ransomware, lateral movement, and insider threats
-- Records attacker keystrokes and commands (HackerCam)
-- Sends instant alerts via email, Slack, webhooks, or SMS
+- Alerts the first time any internal machine touches the honeypot, and groups activity into incidents
+- Records attacker keystrokes and commands (HackerCam), and captures passwords and NetNTLM hashes (SSH, Telnet, FTP, SMB, RDP including NLA, databases)
+- Tripwires on unused ports, port-scan and (optionally) ping-sweep detection
+- Device personas (NAS, Windows file server, printer, Linux server) keep every banner consistent
+- Breadcrumbs: fake credentials to plant on real machines, so a theft names the machine it came from
+- Alerts via email, Slack, webhooks, ntfy, Microsoft Teams, Discord or Pushover; forwards events to a SIEM (syslog/CEF/JSON)
+- Several sensors can report to one central dashboard
 - Monitors WAN ports for newly exposed services
 - Zero false positives — no real services, no real users
 
@@ -94,11 +99,14 @@ The dashboard (7777) and API (7778) listen on every interface by default so a he
 
 The web dashboard at port 7777 provides:
 
+- **Incidents** — activity grouped per attacker, with acknowledge/close and notes
 - **Real-time event feed** — live stream of all honeypot interactions
 - **Session replay** — watch attacker keystrokes in a terminal player
+- **Breadcrumbs** — generate lures to plant and see which one was used
 - **Threat analytics** — top attackers, protocol breakdown, timeline charts
 - **Honeypot management** — enable/disable services, configure ports
-- **Alert configuration** — set up email, Slack, webhook notifications
+- **Alert configuration** — email, Slack, webhook, ntfy, Teams, Discord, Pushover
+- **Settings** — two-factor login, SIEM forwarding, sensors, backups, system info
 - **WAN monitoring** — scan and track public-facing open ports
 
 ## Configuration
@@ -188,18 +196,21 @@ All settings are configured via environment variables in `.env`. Copy `.env.exam
 
 In production (Docker/Pi), honeypots bind to standard ports so they look real to attackers. Internally the containers use high ports to avoid running as root.
 
-| Protocol | External Port | Internal Port | Mimics |
-|----------|--------------|---------------|--------|
-| SSH | 22 | 2222 | OpenSSH 8.9 file server |
-| HTTP | 80 | 8080 | Apache admin portal |
-| HTTPS | 443 | 8443 | Apache admin portal (TLS) |
-| Telnet | 23 | 2323 | Network router |
-| FTP | 21 | 2121 | ProFTPD NAS |
-| MySQL | 3306 | 3307 | MySQL 8.0 database |
-| PostgreSQL | 5432 | 5433 | PostgreSQL 14.5 database |
-| DNS | 53 | 5353 | Misconfigured DNS server (UDP + TCP) |
-| SMB | 445 | 4450 | Windows file server |
-| RDP | 3389 | 3390 | Windows Remote Desktop |
+| Protocol | External Port | Internal Port |
+|----------|--------------|---------------|
+| SSH | 22 | 2222 |
+| HTTP | 80 | 8080 |
+| HTTPS | 443 | 8443 |
+| Telnet | 23 | 2323 |
+| FTP | 21 | 2121 |
+| MySQL | 3306 | 3307 |
+| PostgreSQL | 5432 | 5433 |
+| DNS | 53 | 5353 (UDP + TCP) |
+| SMB | 445 | 4450 |
+| RDP | 3389 | 3390 |
+| Tripwires | 135, 139, 1433, 1521, 2375, 5900, 5985, 6379, 8888, 9200, 11211, 27017 (TCP); 161, 1900, 5060 (UDP) | 40xxx |
+
+What each service claims to be (banners, versions, login pages, host and share names, certificate names) comes from the **persona** (`PERSONA`, default `ubuntu-server`; also `synology-nas`, `qnap-nas`, `windows-file-server`, `hp-printer`). If a host port is already taken (5900 by a VNC server, say), delete that line from `docker-compose.yml` and the port from `TRIPWIRE_TCP_PORTS`.
 
 In development, the high ports are exposed directly (2222, 8080, etc.) to avoid conflicts with host services. All ports are configurable through the dashboard or API.
 
@@ -284,6 +295,21 @@ TLS_CERT=off
 ### Development Mode
 
 `make dev` bypasses Caddy entirely and serves plain HTTP on ports 7777/7778, published on `127.0.0.1` only.
+
+## Detection, Integrations and Operations
+
+Every setting below is documented, with its default, in `.env.example`.
+
+- **Internal contact alerts** (`INTERNAL_CONTACT_ALERTS`, on by default): the first time a private-range address (or anything in `INTERNAL_NETWORKS`) touches the honeypot, every alert channel fires. Exclude your own scanners with `INTERNAL_IGNORE`.
+- **Incidents**: events from one source within `INCIDENT_GAP_MINUTES` form one incident, which escalates with more protocols, port scans and honeytoken use. One notification per new or escalated incident.
+- **Login policy** (`SSH_AUTH_POLICY`, also Telnet/FTP): by default a login succeeds only after 2–4 attempts, because accepting the first password is a well-known honeypot tell. Every attempt is recorded.
+- **Breadcrumbs**: in the dashboard, create a lure (credentials file, `.ssh/config`, `.rdp` file, mapped-drive script, `.pgpass`, `my.cnf`, PuTTY session, AWS-style credentials) and plant it on a real machine. Its credentials are unique, so any use raises a critical alert naming the breadcrumb.
+- **SIEM forwarding**: `FORWARD_SYSLOG_HOST` (RFC 5424 or CEF, over UDP/TCP/TLS) and/or `FORWARD_HTTP_URL` (JSON lines), or set it up under Settings.
+- **Several sensors, one dashboard**: set `SENSOR_MODE=central` on the dashboard instance and register each sensor there (Settings → Sensors) to get its key. On each sensor set `SENSOR_MODE=sensor`, `CENTRAL_URL=https://<central>:7778` and `SENSOR_KEY`. Sensors send their events and finished session recordings.
+- **Two-factor login**: Settings → Security. Keep the recovery codes; changing `SECRET_KEY` makes the stored authenticator secret unreadable.
+- **Backups**: the database is backed up every `BACKUP_INTERVAL_HOURS` (default 24) to `/data/backups`, keeping `BACKUP_KEEP` copies. Download them from Settings → System.
+- **Updates**: `make update` (or `sudo bin/setup-pi.sh --update` on a Pi) backs up the database, pulls, rebuilds, waits until healthy, and rolls back to the previous version if the new one is not.
+- **Ping sweeps** (optional): ICMP and ARP sweep detection needs host networking: `docker compose -f docker-compose.yml -f docker-compose.host-sensor.yml up -d`. Read the comments in that file first; in this mode the dashboard listens on every interface.
 
 ## Censys Integration (Optional)
 
