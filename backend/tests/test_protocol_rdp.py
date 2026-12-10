@@ -8,10 +8,11 @@ import threading
 import time
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric import padding
 
 from services.protocols.rdp_honeypot import (
     RDPHoneypot,
+    _rsa_decrypt_client_random,
+    _rsa_encrypt_client_random,
     _build_mcs_attach_user_confirm,
     _build_mcs_channel_join_confirm,
     _build_mcs_connect_response,
@@ -303,12 +304,23 @@ class TestRSA512:
         # Allow 511-512 due to how primes can work out
         assert 511 <= bit_length <= 512
 
-    def test_pkcs1v15_roundtrip(self):
+    def test_client_random_is_raw_little_endian_rsa(self):
+        """MS-RDPBCGR 5.3.4.1: the client random is a little-endian integer
+        encrypted with raw RSA (no padding); the ciphertext is written
+        little-endian and followed by 8 zero bytes.  Built independently of
+        the honeypot's helpers."""
         key = _generate_rsa_512()
-        plaintext = b"A" * 32  # 32-byte client_random
-        ciphertext = key.public_key().encrypt(plaintext, padding.PKCS1v15())
-        decrypted = key.decrypt(ciphertext, padding.PKCS1v15())
-        assert decrypted == plaintext
+        pub = key.public_key().public_numbers()
+        client_random = bytes(range(1, 33))
+        c = pow(int.from_bytes(client_random, "little"), pub.e, pub.n)
+        blob = c.to_bytes(64, "little") + b"\x00" * 8
+        assert _rsa_encrypt_client_random(client_random, key) == blob
+        assert _rsa_decrypt_client_random(blob, key) == client_random
+
+    def test_decrypt_rejects_out_of_range(self):
+        key = _generate_rsa_512()
+        assert _rsa_decrypt_client_random(b"\xff" * 72, key) is None
+        assert _rsa_decrypt_client_random(b"\x01" * 10, key) is None
 
     def test_different_keys_are_different(self):
         k1 = _generate_rsa_512()
@@ -366,6 +378,31 @@ class TestKeyDerivation:
         _, dk2 = _derive_keys(cr, sr)
         assert dk1 == dk2
 
+    def test_matches_ms_rdpbcgr_formulas(self):
+        """Recompute 5.3.5.1 (Non-FIPS) step by step from the spec text:
+          SaltedHash(S, I) = MD5(S + SHA(I + S + ClientRandom + ServerRandom))
+          PreMasterSecret  = First192Bits(CR) + First192Bits(SR)
+          MasterSecret     = PreMasterHash(A) + PreMasterHash(BB) + PreMasterHash(CCC)
+          SessionKeyBlob   = MasterHash(X) + MasterHash(YY) + MasterHash(ZZZ)
+          MACKey128        = First128Bits(SessionKeyBlob)
+          FinalHash(K)     = MD5(K + ClientRandom + ServerRandom)
+          InitialServerDecryptKey128 = FinalHash(Third128Bits(SessionKeyBlob))
+        """
+        import hashlib
+
+        cr = bytes(range(32))
+        sr = bytes(range(100, 132))
+
+        def salted(s, i):
+            return hashlib.md5(s + hashlib.sha1(i + s + cr + sr).digest()).digest()
+
+        pms = cr[:24] + sr[:24]
+        ms = salted(pms, b"A") + salted(pms, b"BB") + salted(pms, b"CCC")
+        skb = salted(ms, b"X") + salted(ms, b"YY") + salted(ms, b"ZZZ")
+        mac_key, decrypt_key = _derive_keys(cr, sr)
+        assert mac_key == skb[:16]
+        assert decrypt_key == hashlib.md5(skb[32:48] + cr + sr).digest()
+
 
 # ======================================================================
 # New tests: PDU builders
@@ -379,17 +416,25 @@ class TestProprietaryCert:
         cert = _build_proprietary_cert(key)
         assert b"RSA1" in cert
 
-    def test_modulus_is_64_bytes(self):
+    def test_layout_matches_ms_rdpbcgr(self):
+        """PROPRIETARYSERVERCERTIFICATE: dwVersion, dwSigAlgId, dwKeyAlgId,
+        wPublicKeyBlobType=6, wPublicKeyBlobLen, RSA_PUBLIC_KEY (magic,
+        keylen, bitlen, datalen, pubExp, modulus), wSignatureBlobType=8,
+        wSignatureBlobLen, SignatureBlob."""
         key = _generate_rsa_512()
+        pub = key.public_key().public_numbers()
         cert = _build_proprietary_cert(key)
-        # Find RSA1 magic, then check modulus length
-        idx = cert.index(b"RSA1")
-        # After RSA1: bitLen(4) + exponent(4) = 8 bytes, then modulus
-        bit_len = struct.unpack_from("<I", cert, idx + 4)[0]
-        assert bit_len == 512
-        # Modulus starts at idx + 12, should be 64 bytes (512/8)
-        modulus = cert[idx + 12:idx + 12 + 64]
-        assert len(modulus) == 64
+        assert struct.unpack_from("<III", cert, 0) == (1, 1, 1)
+        blob_type, blob_len = struct.unpack_from("<HH", cert, 12)
+        assert (blob_type, blob_len) == (6, 92)
+        magic, keylen, bitlen, datalen, e = struct.unpack_from("<4sIIII", cert, 16)
+        assert (magic, keylen, bitlen, datalen, e) == (b"RSA1", 72, 512, 63, pub.e)
+        modulus = cert[36:36 + 72]
+        assert int.from_bytes(modulus[:64], "little") == pub.n
+        assert modulus[64:] == b"\x00" * 8
+        sig_type, sig_len = struct.unpack_from("<HH", cert, 16 + blob_len)
+        assert (sig_type, sig_len) == (8, 72)
+        assert len(cert) == 16 + blob_len + 4 + sig_len
 
 
 class TestMCSConnectResponse:
@@ -472,10 +517,10 @@ class TestSecurityExchangeParsing:
         key = _generate_rsa_512()
         client_random = b"\x42" * 32
 
-        # Encrypt client_random with the RSA public key
-        # RDP sends little-endian, so we reverse after standard encryption
-        ciphertext_be = key.public_key().encrypt(client_random, padding.PKCS1v15())
-        ciphertext_le = bytes(reversed(ciphertext_be))
+        # Raw RSA over little-endian integers, plus 8 zero padding bytes
+        pub = key.public_key().public_numbers()
+        c = pow(int.from_bytes(client_random, "little"), pub.e, pub.n)
+        ciphertext_le = c.to_bytes(64, "little") + b"\x00" * 8
 
         # Build a minimal Security Exchange PDU
         # TPKT(4) + X.224(3) + MCS SendDataRequest header + security data

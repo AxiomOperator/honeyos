@@ -18,7 +18,6 @@ import struct
 import threading
 from datetime import datetime, timezone
 
-from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric.rsa import (
     RSAPrivateNumbers,
     RSAPublicNumbers,
@@ -27,6 +26,13 @@ from cryptography.hazmat.primitives.asymmetric.rsa import (
     rsa_crt_iqmp,
 )
 
+from services.protocols._common import (
+    Deadline,
+    accept_loop,
+    bind_tcp,
+    recv_exact,
+    safe_process_event,
+)
 from utils.helpers import classify_auth_severity
 from utils.tls import ensure_self_signed_cert
 
@@ -46,7 +52,7 @@ _RDP_NEG_RSP = 0x02
 # RDP Negotiation protocol flags
 _PROTOCOL_RDP = 0x00000000
 _PROTOCOL_SSL = 0x00000001
-_PROTOCOL_HYBRID = 0x00000003  # CredSSP (NLA)
+_PROTOCOL_HYBRID = 0x00000002  # CredSSP (NLA)
 
 # Cookie prefix in X.224 CR
 _COOKIE_PREFIX = b"Cookie: mstshash="
@@ -66,6 +72,18 @@ _USER_CHANNEL_BASE = 1007
 
 # Client Info flags
 _INFO_UNICODE = 0x0010
+
+# Proprietary certificate blob types (MS-RDPBCGR 2.2.1.4.3.1.1)
+_BB_RSA_KEY_BLOB = 0x0006
+_BB_RSA_SIGNATURE_BLOB = 0x0008
+
+# 512-bit key: 64-byte modulus.  Encrypted client randoms are this size
+# plus 8 bytes of zero padding.
+_RSA_MODULUS_BYTES = 64
+
+SESSION_SECONDS = 120
+IDLE_SECONDS = 30
+TLS_HANDSHAKE_SECONDS = 10
 
 
 # ======================================================================
@@ -159,38 +177,71 @@ def _rc4(key: bytes, data: bytes) -> bytes:
 
 def _salted_hash(salt: bytes, input_data: bytes,
                  client_random: bytes, server_random: bytes) -> bytes:
-    """SaltedHash per MS-RDPBCGR 5.3.5."""
+    """SaltedHash(S, I) = MD5(S + SHA(I + S + ClientRandom + ServerRandom))
+    (MS-RDPBCGR 5.3.5.1)."""
     sha1 = hashlib.sha1(input_data + salt + client_random + server_random).digest()
     return hashlib.md5(salt + sha1).digest()
 
 
-def _derive_keys(client_random: bytes, server_random: bytes):
-    """Derive (mac_key, decrypt_key) from client_random + server_random.
+def _final_hash(key: bytes, client_random: bytes, server_random: bytes) -> bytes:
+    """FinalHash(K) = MD5(K + ClientRandom + ServerRandom)."""
+    return hashlib.md5(key + client_random + server_random).digest()
 
-    Follows MS-RDPBCGR 5.3.5 for 128-bit encryption level.
-    Returns (mac_key_16, decrypt_key_16).
-    """
+
+def _session_key_blob(client_random: bytes, server_random: bytes) -> bytes:
     pre_master = client_random[:24] + server_random[:24]
-
-    master = (
-        _salted_hash(pre_master, b"A", client_random, server_random)
-        + _salted_hash(pre_master, b"BB", client_random, server_random)
-        + _salted_hash(pre_master, b"CCC", client_random, server_random)
+    master = b"".join(
+        _salted_hash(pre_master, i, client_random, server_random)
+        for i in (b"A", b"BB", b"CCC")
+    )
+    return b"".join(
+        _salted_hash(master, i, client_random, server_random)
+        for i in (b"X", b"YY", b"ZZZ")
     )
 
-    session_blob = (
-        _salted_hash(master, b"X", client_random, server_random)
-        + _salted_hash(master, b"YY", client_random, server_random)
-        + _salted_hash(master, b"ZZZ", client_random, server_random)
-    )
 
-    mac_key = session_blob[:16]
-    # For 128-bit: final key = MD5(key_material + key_material)
-    decrypt_key = hashlib.md5(
-        session_blob[16:32] + session_blob[16:32]
-    ).digest()
+def _derive_keys(client_random: bytes, server_random: bytes):
+    """Derive the server's (mac_key, decrypt_key) for 128-bit RC4
+    (MS-RDPBCGR 5.3.5.1, Non-FIPS).
 
+    The server decrypts with InitialServerDecryptKey128 =
+    FinalHash(Third128Bits(SessionKeyBlob)), which is the key the client
+    encrypts with (InitialClientEncryptKey128).
+    """
+    blob = _session_key_blob(client_random, server_random)
+    mac_key = blob[:16]
+    decrypt_key = _final_hash(blob[32:48], client_random, server_random)
     return mac_key, decrypt_key
+
+
+def _client_encrypt_key(client_random: bytes, server_random: bytes) -> bytes:
+    """InitialClientEncryptKey128 (the client side of _derive_keys)."""
+    blob = _session_key_blob(client_random, server_random)
+    return _final_hash(blob[32:48], client_random, server_random)
+
+
+def _rsa_encrypt_client_random(client_random: bytes, rsa_key) -> bytes:
+    """What an RDP client sends: the client random, read as a little-endian
+    integer, raised to e mod n (raw RSA, no padding), written little-endian
+    and followed by 8 zero bytes.  Used by tests."""
+    pub = rsa_key.public_key().public_numbers()
+    c = pow(int.from_bytes(client_random, "little"), pub.e, pub.n)
+    return c.to_bytes(_RSA_MODULUS_BYTES, "little") + b"\x00" * 8
+
+
+def _rsa_decrypt_client_random(blob: bytes, rsa_key) -> bytes | None:
+    """Invert _rsa_encrypt_client_random with the private key."""
+    if len(blob) < _RSA_MODULUS_BYTES:
+        return None
+    priv = rsa_key.private_numbers()
+    n = priv.public_numbers.n
+    c = int.from_bytes(blob[:_RSA_MODULUS_BYTES], "little")
+    if c >= n:
+        return None
+    m = pow(c, priv.d, n)
+    if m.bit_length() > 256:
+        return None  # not a 32-byte client random
+    return m.to_bytes(32, "little")
 
 
 # ======================================================================
@@ -198,37 +249,27 @@ def _derive_keys(client_random: bytes, server_random: bytes):
 # ======================================================================
 
 def _build_proprietary_cert(rsa_key) -> bytes:
-    """Build a SERVER_CERTIFICATE (proprietary format) containing the
-    RSA public key.  Signature is zero-filled -- most brute-force tools
-    skip validation.
+    """Build a PROPRIETARYSERVERCERTIFICATE (MS-RDPBCGR 2.2.1.4.3.1.1)
+    carrying the RSA public key.
+
+    The signature is zero-filled: a valid one needs the Terminal Services
+    signing key (MS-RDPBCGR 5.3.3.1.1), which is not embedded here, so
+    clients that verify the signature will drop the connection.
     """
     pub = rsa_key.public_key().public_numbers()
-    modulus_bytes = pub.n.to_bytes(64, "little")
-    exponent = pub.e
+    keylen = _RSA_MODULUS_BYTES + 8
 
-    # RSAPUBKEY structure
-    rsa_pub = struct.pack("<4sII", b"RSA1", 512, exponent)
-    rsa_pub += modulus_bytes
-    rsa_pub += b"\x00" * 8  # 8 zero padding bytes
+    # RSA_PUBLIC_KEY: magic, keylen, bitlen, datalen, pubExp, modulus
+    # (little-endian, keylen bytes including 8 zero padding bytes).
+    rsa_pub = struct.pack("<4sIIII", b"RSA1", keylen, _RSA_MODULUS_BYTES * 8,
+                          _RSA_MODULUS_BYTES - 1, pub.e)
+    rsa_pub += pub.n.to_bytes(_RSA_MODULUS_BYTES, "little") + b"\x00" * 8
 
-    # SERVER_PUBLIC_KEY_DATA
-    key_blob = struct.pack("<II", 0x00000006, len(rsa_pub))  # magic SEC_RSA, length
-    key_blob += rsa_pub
+    sig_blob = b"\x00" * (_RSA_MODULUS_BYTES + 8)
 
-    # Signature (zero-filled, 72 bytes: 8 header + 64 sig)
-    sig_data = b"\x00" * 64
-    sig_blob = struct.pack("<II", 0x00000008, len(sig_data))
-    sig_blob += sig_data
-    sig_blob += b"\x00" * 8  # padding
-
-    # PROPRIETARYSERVERCERTIFICATE
-    cert = struct.pack("<II", 0x00000001, 0x00000001)  # dwVersion, dwSigAlgId
-    cert += struct.pack("<I", 0x00000001)  # dwKeyAlgId
-    cert += struct.pack("<H", len(key_blob))  # wPublicKeyBlobLen
-    cert += key_blob
-    cert += struct.pack("<H", len(sig_blob))  # wSignatureBlobLen
-    cert += sig_blob
-
+    cert = struct.pack("<III", 0x00000001, 0x00000001, 0x00000001)  # version, sig alg, key alg
+    cert += struct.pack("<HH", _BB_RSA_KEY_BLOB, len(rsa_pub)) + rsa_pub
+    cert += struct.pack("<HH", _BB_RSA_SIGNATURE_BLOB, len(sig_blob)) + sig_blob
     return cert
 
 
@@ -411,35 +452,26 @@ def _build_mcs_channel_join_confirm(initiator: int, channel_id: int) -> bytes:
 # PDU parsers
 # ======================================================================
 
-def _recv_tpkt_pdu(sock: socket.socket) -> bytes | None:
-    """Read one TPKT-framed PDU.  Returns full packet bytes or None."""
-    hdr = _recv_exact(sock, 4)
+def _recv_tpkt_pdu(sock: socket.socket, deadline: Deadline | None = None) -> bytes | None:
+    """Read one TPKT-framed PDU.  Returns full packet bytes or None.
+
+    Raises ``socket.timeout`` / ``SessionExpired`` when the peer stalls.
+    """
+    if deadline is None:
+        deadline = Deadline(SESSION_SECONDS, IDLE_SECONDS)
+    hdr = recv_exact(sock, 4, deadline)
     if not hdr or hdr[0] != _TPKT_VERSION:
         return None
     pkt_len = struct.unpack(">H", hdr[2:4])[0]
-    if pkt_len < 4 or pkt_len > 65535:
+    if pkt_len < 4:
         return None
     remaining = pkt_len - 4
     if remaining == 0:
         return hdr
-    payload = _recv_exact(sock, remaining)
+    payload = recv_exact(sock, remaining, deadline)
     if not payload:
         return None
     return hdr + payload
-
-
-def _recv_exact(sock: socket.socket, length: int) -> bytes | None:
-    """Receive exactly *length* bytes or return None on failure."""
-    buf = b""
-    while len(buf) < length:
-        try:
-            chunk = sock.recv(length - len(buf))
-        except (socket.timeout, ConnectionResetError, OSError):
-            return None
-        if not chunk:
-            return None
-        buf += chunk
-    return buf
 
 
 def _parse_mcs_connect_initial(data: bytes) -> dict | None:
@@ -535,19 +567,12 @@ def _parse_security_exchange(data: bytes, rsa_key) -> bytes | None:
             # Try with just remaining data
             enc_len = len(data) - sec_offset
 
-        if enc_len < 64:
+        if enc_len < _RSA_MODULUS_BYTES:
             return None
 
-        enc_blob = data[sec_offset:sec_offset + enc_len]
-
-        # RSA decrypt (PKCS1v15, input is little-endian per MS-RDPBCGR)
-        # The blob is in little-endian format, need to reverse for standard RSA
-        enc_be = bytes(reversed(enc_blob[:64]))  # 512-bit RSA = 64 bytes
-        client_random = rsa_key.decrypt(enc_be, padding.PKCS1v15())
-
-        if len(client_random) == 32:
-            return client_random
-        return None
+        # Raw RSA (no padding) over little-endian integers; the blob is the
+        # 64-byte ciphertext followed by 8 zero bytes.
+        return _rsa_decrypt_client_random(data[sec_offset:sec_offset + enc_len], rsa_key)
 
     except Exception:
         return None
@@ -743,6 +768,7 @@ class RDPHoneypot:
         self._stop_event = threading.Event()
         self._rsa_key = _generate_rsa_512()
         self._tls_context = self._create_tls_context()
+        self.bound = threading.Event()
 
     @staticmethod
     def _create_tls_context() -> ssl.SSLContext:
@@ -757,37 +783,15 @@ class RDPHoneypot:
     # ------------------------------------------------------------------
 
     def run(self) -> None:
-        self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_socket.settimeout(1.0)
-
         try:
-            self._server_socket.bind(("0.0.0.0", self.port))
-            self._server_socket.listen(5)
-            logger.info("RDP honeypot listening on port %d", self.port)
+            self._server_socket = bind_tcp(self.port)
         except OSError as exc:
             logger.error("RDP honeypot could not bind port %d: %s", self.port, exc)
             return
-
-        while not self._stop_event.is_set():
-            try:
-                client, addr = self._server_socket.accept()
-                if self.connection_throttler and (
-                    self.connection_throttler.is_blocked(addr[0], "rdp")
-                    or not self.connection_throttler.track_connect(addr[0], "rdp")
-                ):
-                    client.close()
-                    continue
-                t = threading.Thread(
-                    target=self._handle_client, args=(client, addr), daemon=True
-                )
-                t.start()
-            except socket.timeout:
-                continue
-            except OSError:
-                if not self._stop_event.is_set():
-                    logger.exception("RDP accept error")
-                break
+        logger.info("RDP honeypot listening on port %d", self.port)
+        self.bound.set()
+        accept_loop(self._server_socket, self._stop_event, "rdp",
+                    self.connection_throttler, self._handle_client)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -807,14 +811,14 @@ class RDPHoneypot:
         session_id: str | None = None
         sock: socket.socket = client_sock  # may be replaced by TLS socket
         use_tls = False
+        deadline = Deadline(SESSION_SECONDS, IDLE_SECONDS)
         app_ctx = self.app.app_context() if self.app else None
         if app_ctx:
             app_ctx.push()
         try:
-            client_sock.settimeout(30)
 
             # ---- Phase 1: X.224 Connection Request / Confirm ----
-            tpkt = self._recv_exact(client_sock, 4)
+            tpkt = recv_exact(client_sock, 4, deadline)
             if not tpkt or tpkt[0] != _TPKT_VERSION:
                 return
 
@@ -823,7 +827,7 @@ class RDPHoneypot:
                 return
 
             remaining = pkt_len - 4
-            payload = self._recv_exact(client_sock, remaining)
+            payload = recv_exact(client_sock, remaining, deadline)
             if not payload:
                 return
 
@@ -872,6 +876,7 @@ class RDPHoneypot:
             # ---- TLS handshake (if TLS path) ----
             if use_tls:
                 try:
+                    deadline.apply(client_sock, TLS_HANDSHAKE_SECONDS)
                     sock = self._tls_context.wrap_socket(
                         client_sock, server_side=True,
                     )
@@ -890,7 +895,7 @@ class RDPHoneypot:
                     )
 
             # ---- Phase 2: MCS Connect Initial / Response ----
-            pdu = _recv_tpkt_pdu(sock)
+            pdu = _recv_tpkt_pdu(sock, deadline)
             if pdu is None:
                 # Client disconnected -- scanner that only does X.224
                 return
@@ -925,12 +930,12 @@ class RDPHoneypot:
                 )
 
             # ---- Phase 3: Erect Domain Request (discard) ----
-            pdu = _recv_tpkt_pdu(sock)
+            pdu = _recv_tpkt_pdu(sock, deadline)
             if pdu is None:
                 return
 
             # ---- Phase 4: Attach User Request → Confirm ----
-            pdu = _recv_tpkt_pdu(sock)
+            pdu = _recv_tpkt_pdu(sock, deadline)
             if pdu is None:
                 return
 
@@ -941,7 +946,7 @@ class RDPHoneypot:
             # ---- Phase 5: Channel Join loop ----
             all_channels = [_IO_CHANNEL] + channel_ids + [user_channel]
             for _ in range(len(all_channels) + 5):  # generous limit
-                pdu = _recv_tpkt_pdu(sock)
+                pdu = _recv_tpkt_pdu(sock, deadline)
                 if pdu is None:
                     return
 
@@ -966,7 +971,7 @@ class RDPHoneypot:
                 creds = _parse_client_info_tls(pdu)
                 if creds is None:
                     # Try reading one more PDU
-                    pdu = _recv_tpkt_pdu(sock)
+                    pdu = _recv_tpkt_pdu(sock, deadline)
                     if pdu is None:
                         return
                     creds = _parse_client_info_tls(pdu)
@@ -977,7 +982,7 @@ class RDPHoneypot:
                 client_random = _parse_security_exchange(pdu, self._rsa_key)
                 if client_random is None:
                     # Try reading one more PDU
-                    pdu = _recv_tpkt_pdu(sock)
+                    pdu = _recv_tpkt_pdu(sock, deadline)
                     if pdu is None:
                         return
                     client_random = _parse_security_exchange(pdu, self._rsa_key)
@@ -988,7 +993,7 @@ class RDPHoneypot:
                 _mac_key, decrypt_key = _derive_keys(client_random, server_random)
 
                 # Phase 8: Client Info PDU (RC4-encrypted credentials)
-                pdu = _recv_tpkt_pdu(sock)
+                pdu = _recv_tpkt_pdu(sock, deadline)
                 if pdu is None:
                     return
 
@@ -1019,7 +1024,10 @@ class RDPHoneypot:
             if self.connection_throttler:
                 self.connection_throttler.track_disconnect(addr[0])
             if session_id and self.session_recorder:
-                self.session_recorder.end_session(session_id)
+                try:
+                    self.session_recorder.end_session(session_id)
+                except Exception:
+                    logger.exception("Failed to end RDP session")
             try:
                 sock.close()
             except OSError:
@@ -1164,7 +1172,7 @@ class RDPHoneypot:
             proto_names = []
             if req_protocols & _PROTOCOL_SSL:
                 proto_names.append("SSL")
-            if req_protocols & 0x00000002:
+            if req_protocols & _PROTOCOL_HYBRID:
                 proto_names.append("CredSSP")
             if not proto_names:
                 proto_names.append("RDP")
@@ -1179,17 +1187,16 @@ class RDPHoneypot:
             addr[0],
         )
 
-        if self.event_processor:
-            self.event_processor.process_event({
-                "event_type": "connection",
-                "protocol": "rdp",
-                "source_ip": addr[0],
-                "source_port": addr[1],
-                "destination_port": self.port,
-                "severity": severity,
-                "session_id": session_id,
-                "details": details,
-            })
+        safe_process_event(self.event_processor, {
+            "event_type": "connection",
+            "protocol": "rdp",
+            "source_ip": addr[0],
+            "source_port": addr[1],
+            "destination_port": self.port,
+            "severity": severity,
+            "session_id": session_id,
+            "details": details,
+        })
 
     def _emit_auth_event(self, addr: tuple, session_id: str | None,
                          username: str, password: str, domain: str) -> None:
@@ -1201,36 +1208,17 @@ class RDPHoneypot:
             addr[0],
         )
 
-        if self.event_processor:
-            self.event_processor.process_event({
-                "event_type": "authentication",
-                "protocol": "rdp",
-                "source_ip": addr[0],
-                "source_port": addr[1],
-                "destination_port": self.port,
-                "severity": classify_auth_severity(username, password),
-                "session_id": session_id,
-                "details": {
-                    "username": username,
-                    "password": password,
-                    "domain": domain,
-                },
-            })
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _recv_exact(sock: socket.socket, length: int) -> bytes | None:
-        """Receive exactly *length* bytes or return None on failure."""
-        buf = b""
-        while len(buf) < length:
-            try:
-                chunk = sock.recv(length - len(buf))
-            except (socket.timeout, ConnectionResetError, OSError):
-                return None
-            if not chunk:
-                return None
-            buf += chunk
-        return buf
+        safe_process_event(self.event_processor, {
+            "event_type": "authentication",
+            "protocol": "rdp",
+            "source_ip": addr[0],
+            "source_port": addr[1],
+            "destination_port": self.port,
+            "severity": classify_auth_severity(username, password),
+            "session_id": session_id,
+            "details": {
+                "username": username,
+                "password": password,
+                "domain": domain,
+            },
+        })
