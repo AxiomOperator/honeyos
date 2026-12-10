@@ -32,7 +32,7 @@ SECRET_KEYS = frozenset({
 CHANNEL_FIELDS = {
     "email": {"required": ["to_addresses"],
               "optional": ["smtp_host", "smtp_port", "smtp_username", "smtp_password",
-                           "smtp_use_tls", "from_address"]},
+                           "smtp_use_tls", "from_address", "subject_prefix"]},
     "webhook": {"required": ["url"], "optional": ["headers"]},
     "slack": {"required": ["webhook_url"], "optional": []},
     "ntfy": {"required": ["topic"], "optional": ["server", "token", "priority"]},
@@ -209,6 +209,17 @@ def update_alert(alert_id: str):
 
     db.session.commit()
     return jsonify(alert_to_public_dict(alert))
+
+
+@alerts_bp.route("/api/alerts/<alert_id>", methods=["DELETE"])
+def delete_alert(alert_id: str):
+    """Delete an alert rule / channel."""
+    alert = db.session.get(Alert, alert_id)
+    if alert is None:
+        return jsonify({"error": "Alert not found"}), 404
+    db.session.delete(alert)
+    db.session.commit()
+    return jsonify({"status": "deleted", "id": alert_id})
 
 
 @alerts_bp.route("/api/alerts/<alert_id>/test", methods=["POST"])

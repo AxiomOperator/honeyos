@@ -73,6 +73,11 @@ def list_attackers():
         grouped = grouped.filter(Event.protocol == protocol)
     if search:
         grouped = grouped.filter(Event.source_ip.contains(search, autoescape=True))
+    sensor_id = request.args.get("sensor_id")
+    if sensor_id:
+        # "local" = seen by this instance (sensor_id NULL)
+        grouped = grouped.filter(Event.sensor_id.is_(None) if sensor_id == "local"
+                                 else Event.sensor_id == sensor_id)
     if country_code:
         grouped = (
             grouped.join(IPGeoCache, IPGeoCache.ip == Event.source_ip)

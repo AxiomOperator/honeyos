@@ -373,7 +373,14 @@ class AlertService:
         smtp_pass = config.get("smtp_password") or self._cfg("SMTP_PASSWORD", "")
         use_tls = config.get("smtp_use_tls", self._cfg("SMTP_USE_TLS", True))
         from_addr = config.get("from_address") or self._cfg("SMTP_FROM_ADDRESS", "honeyos@localhost")
-        to_addrs = config.get("to_addresses", [])
+        to_addrs = config.get("to_addresses") or config.get("to_address") or []
+        if isinstance(to_addrs, str):
+            # Older dashboards saved a single "to_address" string; accept a
+            # comma-separated string either way.
+            to_addrs = [a.strip() for a in to_addrs.split(",") if a.strip()]
+        prefix = config.get("subject_prefix")
+        if isinstance(prefix, str) and prefix.strip():
+            subject = f"{prefix.strip()} {subject}"
 
         if not smtp_host or not to_addrs:
             logger.warning("Email alert skipped -- SMTP not configured")

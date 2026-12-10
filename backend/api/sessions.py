@@ -68,6 +68,13 @@ def list_sessions():
         base_query = base_query.filter(Session.status == status)
         count_query = count_query.filter(Session.status == status)
 
+    sensor_id = request.args.get("sensor_id")
+    if sensor_id:
+        # "local" = recorded by this instance (sensor_id NULL)
+        cond = Session.sensor_id.is_(None) if sensor_id == "local" else Session.sensor_id == sensor_id
+        base_query = base_query.filter(cond)
+        count_query = count_query.filter(cond)
+
     active_only = request.args.get("active_only", "false").lower() in ("true", "1", "yes")
     if active_only and not status:
         base_query = base_query.filter(Session.status == "active")
@@ -81,7 +88,7 @@ def list_sessions():
         .options(db.load_only(
             Session.id, Session.source_ip, Session.protocol, Session.start_time,
             Session.end_time, Session.last_activity, Session.duration_seconds,
-            Session.commands_count, Session.status,
+            Session.commands_count, Session.status, Session.sensor_id,
         ))
         .order_by(Session.start_time.desc())
         .offset((page - 1) * per_page)
