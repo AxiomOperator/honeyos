@@ -280,6 +280,26 @@ def _run_migrations() -> None:
             conn.commit()
             logger.info("Migration: added throttled column to events table")
 
+        # Add last_activity to sessions (reaper measures idleness from it)
+        result = conn.execute(sqlalchemy.text("PRAGMA table_info(sessions)"))
+        columns = {row[1] for row in result}
+        if "last_activity" not in columns:
+            conn.execute(sqlalchemy.text(
+                "ALTER TABLE sessions ADD COLUMN last_activity DATETIME"
+            ))
+            conn.commit()
+            logger.info("Migration: added last_activity column to sessions table")
+
+        # Indexes that db.create_all() only creates on brand-new tables.
+        # IF NOT EXISTS makes these no-ops on fresh installs.
+        for index_sql in (
+            "CREATE INDEX IF NOT EXISTS ix_events_session_id ON events (session_id)",
+            "CREATE INDEX IF NOT EXISTS ix_sessions_start_time ON sessions (start_time)",
+            "CREATE INDEX IF NOT EXISTS ix_ip_geo_cache_looked_up_at ON ip_geo_cache (looked_up_at)",
+        ):
+            conn.execute(sqlalchemy.text(index_sql))
+        conn.commit()
+
 
 def _seed_defaults() -> None:
     """Populate default honeypot configs and system settings if the tables

@@ -53,7 +53,7 @@ class Event(db.Model):
     timestamp = db.Column(db.DateTime, default=_utcnow, index=True)
     severity = db.Column(db.String(16), default="medium", index=True)
     details = db.Column(db.Text)  # stored as JSON text
-    session_id = db.Column(db.Text, db.ForeignKey("sessions.id"), nullable=True)
+    session_id = db.Column(db.Text, db.ForeignKey("sessions.id"), nullable=True, index=True)
     user_agent = db.Column(db.Text)
     raw_payload = db.Column(db.Text)
     geolocation = db.Column(db.Text)  # stored as JSON text
@@ -93,8 +93,11 @@ class Session(db.Model):
     id = db.Column(db.Text, primary_key=True)
     source_ip = db.Column(db.String(45), nullable=False, index=True)
     protocol = db.Column(db.String(32), nullable=False)
-    start_time = db.Column(db.DateTime, default=_utcnow)
+    start_time = db.Column(db.DateTime, default=_utcnow, index=True)
     end_time = db.Column(db.DateTime, nullable=True)
+    # Last recorded activity; the reaper measures idleness from this, not
+    # from start_time, so long-running sessions are not cut off.
+    last_activity = db.Column(db.DateTime, nullable=True)
     duration_seconds = db.Column(db.Float, nullable=True)
     commands_count = db.Column(db.Integer, default=0)
     keystrokes = db.Column(db.Text)  # JSON
@@ -103,19 +106,29 @@ class Session(db.Model):
     status = db.Column(db.String(16), default="active", index=True)
     threat_intel = db.Column(db.Text)  # JSON
 
-    def to_dict(self) -> dict:
+    def to_summary_dict(self) -> dict:
+        """Session metadata without the (potentially large) recording blobs.
+
+        Used by list endpoints; the detail endpoint uses :meth:`to_dict`.
+        """
         return {
             "id": self.id,
             "source_ip": self.source_ip,
             "protocol": self.protocol,
             "start_time": _iso_utc(self.start_time),
             "end_time": _iso_utc(self.end_time),
+            "last_activity": _iso_utc(self.last_activity),
             "duration_seconds": self.duration_seconds,
             "commands_count": self.commands_count,
+            "status": self.status,
+        }
+
+    def to_dict(self) -> dict:
+        return {
+            **self.to_summary_dict(),
             "keystrokes": _json_col_to_python(self.keystrokes),
             "commands": _json_col_to_python(self.commands),
             "file_transfers": _json_col_to_python(self.file_transfers),
-            "status": self.status,
             "threat_intel": _json_col_to_python(self.threat_intel),
         }
 
@@ -241,7 +254,7 @@ class AuthSession(db.Model):
 
 
 # ---------------------------------------------------------------------------
-# IPGeoCache
+# ThrottleBlock
 # ---------------------------------------------------------------------------
 
 class ThrottleBlock(db.Model):
@@ -276,7 +289,7 @@ class IPGeoCache(db.Model):
     isp = db.Column(db.String(256))
     org = db.Column(db.String(256))
     asn = db.Column(db.String(64))
-    looked_up_at = db.Column(db.DateTime, default=_utcnow)
+    looked_up_at = db.Column(db.DateTime, default=_utcnow, index=True)
 
     def to_dict(self) -> dict:
         return {
