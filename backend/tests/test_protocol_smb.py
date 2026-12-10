@@ -146,8 +146,10 @@ class TestBuildSpnegoInit:
     def test_is_valid_asn1(self):
         hp = _make_smb()
         token = hp._build_spnego_init()
-        # Should start with ASN.1 context tag 0xa0
-        assert token[0] == 0xA0
+        # GSS-API InitialContextToken: [APPLICATION 0] (0x60), whose
+        # declared length covers exactly the rest of the token.
+        assert token[0] == 0x60
+        assert token[1] == len(token) - 2
 
 
 class TestExtractTreePath:
