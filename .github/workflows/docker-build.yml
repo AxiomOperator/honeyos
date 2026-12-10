@@ -10,6 +10,10 @@ env:
   GHCR_REGISTRY: ghcr.io
   DOCKERHUB_USERNAME: honeyos
 
+# Least privilege by default; jobs that publish images widen it themselves.
+permissions:
+  contents: read
+
 jobs:
   # The same job pull requests run, defined once in ci.yml, so an image is
   # never built from code that has not passed it.
@@ -36,6 +40,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Read version
         id: version
@@ -92,6 +98,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Read version
         id: version
@@ -172,6 +180,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Update Docker Hub description
         uses: peter-evans/dockerhub-description@v5
