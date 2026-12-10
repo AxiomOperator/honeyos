@@ -1,12 +1,23 @@
 """
 AlertService -- evaluates alert conditions, dispatches notifications.
+
+Matching runs on the caller's thread (it is a cheap DB read), but sending
+does not: notifications go through SMTP or HTTP with multi-second timeouts,
+and the caller is usually a honeypot handler thread.  Matched alerts are
+queued to a single background worker.  The cooldown is claimed atomically
+in the database before queueing, so concurrent events cannot both pass the
+cooldown check and send duplicates.
 """
 
-import json
 import logging
+import queue
 import smtplib
-from datetime import datetime, timezone
+import threading
+import time
+from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
+from types import SimpleNamespace
 
 import requests
 
@@ -15,17 +26,45 @@ from utils.helpers import parse_json_field
 
 logger = logging.getLogger(__name__)
 
+# Pending notifications beyond this are dropped (and logged) rather than
+# letting an event flood grow memory without bound.
+MAX_QUEUED_ALERTS = 1000
+
+
+def _snapshot_event(event) -> SimpleNamespace:
+    """Copy the fields a payload needs, detached from the ORM session."""
+    return SimpleNamespace(
+        id=event.id,
+        event_type=event.event_type,
+        protocol=event.protocol,
+        source_ip=event.source_ip,
+        destination_port=event.destination_port,
+        severity=event.severity,
+        timestamp=event.timestamp,
+    )
+
 
 class AlertService:
     """Evaluate alert rules and dispatch notifications."""
 
-    def __init__(self, config=None):
+    def __init__(self, config=None, async_send: bool = True):
+        """*config* may be a config class/object (attribute access) or a
+        mapping such as ``flask.current_app.config``.  With *async_send*
+        False, matched alerts are sent on the calling thread."""
         self.config = config or {}
-        self.cooldown_seconds = int(
-            getattr(config, "ALERT_COOLDOWN_SECONDS", 300)
-            if config
-            else 300
-        )
+        self.async_send = async_send
+        self.cooldown_seconds = int(self._cfg("ALERT_COOLDOWN_SECONDS", 300))
+        self._queue: queue.Queue = queue.Queue(maxsize=MAX_QUEUED_ALERTS)
+        self._worker: threading.Thread | None = None
+        self._worker_lock = threading.Lock()
+
+    def _cfg(self, key: str, default=None):
+        """Read a setting from either a mapping or an attribute-style config."""
+        if isinstance(self.config, Mapping):
+            value = self.config.get(key, default)
+        else:
+            value = getattr(self.config, key, default)
+        return default if value is None else value
 
     # ------------------------------------------------------------------
     # Condition evaluation
@@ -34,16 +73,21 @@ class AlertService:
     def check_conditions(self, event) -> None:
         """
         Iterate over all enabled alerts and evaluate their conditions
-        against *event*.  If matched, dispatch the alert (respecting
-        cooldown).
+        against *event*.  Each match whose cooldown can be claimed is sent
+        (in the background unless ``async_send`` is False).
         """
         alerts = Alert.query.filter_by(enabled=True).all()
 
         for alert in alerts:
             conditions = parse_json_field(alert.conditions) or {}
-            if self._matches(conditions, event):
-                if self._cooldown_ok(alert):
-                    self.send_alert(alert, event)
+            if not self._matches(conditions, event):
+                continue
+            if not self._claim_cooldown(alert):
+                continue
+            if self.async_send:
+                self._enqueue(alert.id, _snapshot_event(event))
+            else:
+                self.send_alert(alert, event)
 
     def _matches(self, conditions: dict, event) -> bool:
         """
@@ -53,7 +97,7 @@ class AlertService:
         - event_type : exact match
         - protocol   : exact match (case-insensitive)
         - severity   : list of acceptable severities
-        - source_ip  : exact match or CIDR (simplified to prefix)
+        - source_ip  : exact match
         """
         if not conditions:
             return True  # no conditions = always fire
@@ -63,7 +107,7 @@ class AlertService:
                 return False
 
         if "protocol" in conditions:
-            if event.protocol.lower() != conditions["protocol"].lower():
+            if (event.protocol or "").lower() != str(conditions["protocol"]).lower():
                 return False
 
         if "severity" in conditions:
@@ -79,16 +123,83 @@ class AlertService:
 
         return True
 
-    def _cooldown_ok(self, alert: Alert) -> bool:
-        """Return True if enough time has elapsed since the last send."""
-        if alert.last_sent is None:
-            return True
+    def _claim_cooldown(self, alert: Alert) -> bool:
+        """Atomically take the alert's cooldown slot.
+
+        A single UPDATE sets ``last_sent`` only if the cooldown has expired,
+        so of several concurrent events exactly one wins.  Returns True if
+        this caller may send.  The slot is kept even if the send then fails,
+        which stops a broken endpoint from being retried on every event.
+        """
         now = datetime.now(timezone.utc)
-        last = alert.last_sent
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=timezone.utc)
-        elapsed = (now - last).total_seconds()
-        return elapsed >= self.cooldown_seconds
+        cutoff = now - timedelta(seconds=self.cooldown_seconds)
+        try:
+            result = db.session.execute(
+                db.update(Alert)
+                .where(
+                    Alert.id == alert.id,
+                    db.or_(Alert.last_sent.is_(None), Alert.last_sent <= cutoff),
+                )
+                .values(last_sent=now)
+                .execution_options(synchronize_session=False)
+            )
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            logger.exception("Failed to claim cooldown for alert %s", alert.id)
+            return False
+        return result.rowcount == 1
+
+    # ------------------------------------------------------------------
+    # Background worker
+    # ------------------------------------------------------------------
+
+    def _enqueue(self, alert_id: str, event) -> None:
+        from flask import current_app
+
+        try:
+            app = current_app._get_current_object()
+        except RuntimeError:
+            logger.warning("Alert %s not queued: no application context", alert_id)
+            return
+        self._ensure_worker()
+        try:
+            self._queue.put_nowait((app, alert_id, event))
+        except queue.Full:
+            logger.warning("Alert queue full; dropping alert %s for event %s",
+                           alert_id, getattr(event, "id", "?"))
+
+    def _ensure_worker(self) -> None:
+        with self._worker_lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(
+                    target=self._worker_loop, daemon=True, name="alert-sender")
+                self._worker.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            app, alert_id, event = self._queue.get()
+            try:
+                with app.app_context():
+                    try:
+                        alert = db.session.get(Alert, alert_id)
+                        if alert is not None and alert.enabled:
+                            self.send_alert(alert, event)
+                    finally:
+                        db.session.remove()
+            except Exception:
+                logger.exception("Alert worker failed for alert %s", alert_id)
+            finally:
+                self._queue.task_done()
+
+    def wait_for_pending(self, timeout: float = 5.0) -> bool:
+        """Block until queued alerts have been processed (tests, shutdown)."""
+        deadline = time.monotonic() + timeout
+        while self._queue.unfinished_tasks:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
 
     # ------------------------------------------------------------------
     # Dispatch
@@ -113,9 +224,21 @@ class AlertService:
             logger.exception("Failed to send alert %s", alert.id)
 
         if success:
-            alert.last_sent = datetime.now(timezone.utc)
-            alert.send_count = (alert.send_count or 0) + 1
-            db.session.commit()
+            try:
+                db.session.execute(
+                    db.update(Alert)
+                    .where(Alert.id == alert.id)
+                    .values(
+                        last_sent=datetime.now(timezone.utc),
+                        send_count=db.func.coalesce(Alert.send_count, 0) + 1,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                db.session.commit()
+                db.session.refresh(alert)
+            except Exception:
+                db.session.rollback()
+                logger.exception("Failed to record send for alert %s", alert.id)
             logger.info("Alert %s (%s) sent successfully", alert.name, alert.alert_type)
 
         return success
@@ -126,12 +249,12 @@ class AlertService:
 
     def send_email(self, config: dict, subject: str, body: str) -> bool:
         """Send an alert email via SMTP."""
-        smtp_host = config.get("smtp_host") or getattr(self.config, "SMTP_HOST", "")
-        smtp_port = int(config.get("smtp_port") or getattr(self.config, "SMTP_PORT", 587))
-        smtp_user = config.get("smtp_username") or getattr(self.config, "SMTP_USERNAME", "")
-        smtp_pass = config.get("smtp_password") or getattr(self.config, "SMTP_PASSWORD", "")
-        use_tls = config.get("smtp_use_tls", getattr(self.config, "SMTP_USE_TLS", True))
-        from_addr = config.get("from_address") or getattr(self.config, "SMTP_FROM_ADDRESS", "honeyos@localhost")
+        smtp_host = config.get("smtp_host") or self._cfg("SMTP_HOST", "")
+        smtp_port = int(config.get("smtp_port") or self._cfg("SMTP_PORT", 587))
+        smtp_user = config.get("smtp_username") or self._cfg("SMTP_USERNAME", "")
+        smtp_pass = config.get("smtp_password") or self._cfg("SMTP_PASSWORD", "")
+        use_tls = config.get("smtp_use_tls", self._cfg("SMTP_USE_TLS", True))
+        from_addr = config.get("from_address") or self._cfg("SMTP_FROM_ADDRESS", "honeyos@localhost")
         to_addrs = config.get("to_addresses", [])
 
         if not smtp_host or not to_addrs:
@@ -144,13 +267,14 @@ class AlertService:
         msg["To"] = ", ".join(to_addrs) if isinstance(to_addrs, list) else to_addrs
 
         try:
-            server = smtplib.SMTP(smtp_host, smtp_port, timeout=10)
-            if use_tls:
-                server.starttls()
-            if smtp_user:
-                server.login(smtp_user, smtp_pass)
-            server.sendmail(from_addr, to_addrs, msg.as_string())
-            server.quit()
+            # The context manager closes the connection even when a step
+            # fails, so a bad password or TLS error does not leak a socket.
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+                if use_tls:
+                    server.starttls()
+                if smtp_user:
+                    server.login(smtp_user, smtp_pass)
+                server.sendmail(from_addr, to_addrs, msg.as_string())
             return True
         except Exception:
             logger.exception("SMTP send failed")
@@ -174,7 +298,7 @@ class AlertService:
 
     def send_slack(self, config: dict, payload: dict) -> bool:
         """Send a message to Slack via incoming webhook."""
-        url = config.get("webhook_url") or getattr(self.config, "SLACK_WEBHOOK_URL", "")
+        url = config.get("webhook_url") or self._cfg("SLACK_WEBHOOK_URL", "")
         if not url:
             logger.warning("Slack alert skipped -- no webhook URL configured")
             return False
