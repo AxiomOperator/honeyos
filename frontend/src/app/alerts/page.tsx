@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Bell,
   Plus,
@@ -22,7 +23,9 @@ import {
   testAlert as testAlertApi,
 } from '@/lib/api';
 import type { Alert } from '@/lib/api';
-import { formatDate, formatRelativeTime, formatNumber } from '@/utils/formatters';
+import { EVENT_PROTOCOLS, EVENT_TYPES, formatEventType } from '@/lib/constants';
+import { describeAlertConfig } from '@/lib/alerts';
+import { formatRelativeTime, formatNumber } from '@/utils/formatters';
 import clsx from 'clsx';
 
 const alertTypeIcons: Record<string, React.ElementType> = {
@@ -53,15 +56,7 @@ interface AlertFormData {
   conditions: AlertConditions;
 }
 
-const protocolOptions = [
-  '', 'ssh', 'http', 'https', 'telnet', 'ftp', 'mysql', 'postgresql', 'dns', 'smb', 'rdp',
-];
-
 const severityOptions = ['low', 'medium', 'high', 'critical'];
-
-const eventTypeOptions = [
-  '', 'connection', 'authentication', 'command', 'file_transfer', 'share_access', 'query', 'http_request', 'dns_query',
-];
 
 const configFieldsByType: Record<string, { key: string; label: string; placeholder: string; type?: string }[]> = {
   email: [
@@ -82,18 +77,28 @@ const configFieldsByType: Record<string, { key: string; label: string; placehold
   ],
 };
 
+const EMPTY_FORM: AlertFormData = {
+  name: '',
+  alert_type: 'email',
+  enabled: true,
+  config: {},
+  conditions: {},
+};
+
 export default function AlertsPage() {
-  const { alerts, alertsLoading, alertsError, fetchAlerts } = useStore();
-  const readOnly = useStore((s) => s.readOnly);
+  const { alerts, alertsLoading, alertsError, fetchAlerts, readOnly } = useStore(
+    useShallow((s) => ({
+      alerts: s.alerts,
+      alertsLoading: s.alertsLoading,
+      alertsError: s.alertsError,
+      fetchAlerts: s.fetchAlerts,
+      readOnly: s.readOnly,
+    }))
+  );
 
   const [showAddModal, setShowAddModal] = useState(false);
-  const [formData, setFormData] = useState<AlertFormData>({
-    name: '',
-    alert_type: 'email',
-    enabled: true,
-    config: {},
-    conditions: {},
-  });
+  const [formData, setFormData] = useState<AlertFormData>(EMPTY_FORM);
+  const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{
@@ -102,18 +107,48 @@ export default function AlertsPage() {
     message: string;
   } | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [toggleError, setToggleError] = useState<{ id: string; message: string } | null>(null);
+  const formId = useId();
+  const fieldId = (name: string) => `${formId}-${name}`;
 
   useEffect(() => {
     fetchAlerts();
   }, [fetchAlerts]);
 
+  const openModal = () => {
+    setFormError(null);
+    setShowAddModal(true);
+  };
+
+  const closeModal = () => {
+    setShowAddModal(false);
+    setFormError(null);
+  };
+
+  // Escape closes the modal.
+  useEffect(() => {
+    if (!showAddModal) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowAddModal(false);
+        setFormError(null);
+      }
+    };
+    document.addEventListener('keydown', handleKey);
+    return () => document.removeEventListener('keydown', handleKey);
+  }, [showAddModal]);
+
   const handleToggle = async (alert: Alert) => {
     setTogglingId(alert.id);
+    setToggleError(null);
     try {
       await updateAlert(alert.id, { enabled: !alert.enabled });
       await fetchAlerts();
     } catch (err) {
-      console.error('Failed to toggle alert:', err);
+      setToggleError({
+        id: alert.id,
+        message: err instanceof Error ? err.message : 'Failed to update alert',
+      });
     } finally {
       setTogglingId(null);
     }
@@ -139,6 +174,7 @@ export default function AlertsPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setFormError(null);
     try {
       const conditions: Record<string, unknown> = {};
       if (formData.conditions.protocol) conditions.protocol = formData.conditions.protocol;
@@ -154,9 +190,10 @@ export default function AlertsPage() {
       });
       await fetchAlerts();
       setShowAddModal(false);
-      setFormData({ name: '', alert_type: 'email', enabled: true, config: {}, conditions: {} });
+      setFormData(EMPTY_FORM);
     } catch (err) {
-      console.error('Failed to create alert:', err);
+      // Keep the modal and the user's input; say what went wrong.
+      setFormError(err instanceof Error ? err.message : 'Failed to create alert');
     } finally {
       setSaving(false);
     }
@@ -175,7 +212,8 @@ export default function AlertsPage() {
           </p>
         </div>
         <button
-          onClick={() => setShowAddModal(true)}
+          type="button"
+          onClick={openModal}
           disabled={readOnly}
           className="btn-primary flex items-center gap-2 text-sm disabled:opacity-40 disabled:cursor-not-allowed"
         >
@@ -207,7 +245,8 @@ export default function AlertsPage() {
             Set up notification channels to be alerted when intrusions are detected.
           </p>
           <button
-            onClick={() => setShowAddModal(true)}
+            type="button"
+            onClick={openModal}
             disabled={readOnly}
             className="btn-primary inline-flex items-center gap-2 text-sm disabled:opacity-40 disabled:cursor-not-allowed"
           >
@@ -268,16 +307,14 @@ export default function AlertsPage() {
                         </span>
                       </div>
 
-                      {/* Config summary */}
+                      {/* Config summary (credentials masked) */}
                       {alert.config && (
-                        <div className="mt-2 text-xs text-gray-600 font-mono">
-                          {Object.entries(alert.config as Record<string, string>)
-                            .filter(([k]) => k !== 'secret' && k !== 'password')
-                            .map(([k, v]) => (
-                              <span key={k} className="mr-3">
-                                {k}: {String(v)}
-                              </span>
-                            ))}
+                        <div className="mt-2 text-xs text-gray-600 font-mono break-all">
+                          {describeAlertConfig(alert.config).map(([k, v]) => (
+                            <span key={k} className="mr-3">
+                              {k}: {v}
+                            </span>
+                          ))}
                         </div>
                       )}
 
@@ -312,7 +349,7 @@ export default function AlertsPage() {
                           if (cond.event_type) {
                             badges.push(
                               <span key="evt" className="px-2 py-0.5 rounded-sm text-xs bg-purple-500/10 text-purple-400 border border-purple-500/20">
-                                Event: {String(cond.event_type).replace(/_/g, ' ')}
+                                Event: {formatEventType(String(cond.event_type))}
                               </span>
                             );
                           }
@@ -343,11 +380,18 @@ export default function AlertsPage() {
                           {tr.message}
                         </div>
                       )}
+                      {toggleError?.id === alert.id && (
+                        <div role="alert" className="mt-2 flex items-center gap-2 text-xs text-red-400">
+                          <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                          {toggleError.message}
+                        </div>
+                      )}
                     </div>
                   </div>
 
                   <div className="flex items-center gap-2">
                     <button
+                      type="button"
                       onClick={() => handleTest(alert)}
                       disabled={readOnly || testingId === alert.id || !alert.enabled}
                       className="btn-secondary flex items-center gap-1.5 text-xs disabled:opacity-40"
@@ -356,6 +400,7 @@ export default function AlertsPage() {
                       {testingId === alert.id ? 'Testing...' : 'Test'}
                     </button>
                     <button
+                      type="button"
                       onClick={() => handleToggle(alert)}
                       disabled={readOnly || togglingId === alert.id}
                       className={clsx(
@@ -365,11 +410,13 @@ export default function AlertsPage() {
                           : 'text-gray-600 hover:bg-gray-500/10'
                       )}
                       title={alert.enabled ? 'Disable' : 'Enable'}
+                      aria-label={`${alert.enabled ? 'Disable' : 'Enable'} alert ${alert.name}`}
+                      aria-pressed={alert.enabled}
                     >
                       {alert.enabled ? (
-                        <Power className="w-4 h-4" />
+                        <Power className="w-4 h-4" aria-hidden="true" />
                       ) : (
-                        <PowerOff className="w-4 h-4" />
+                        <PowerOff className="w-4 h-4" aria-hidden="true" />
                       )}
                     </button>
                   </div>
@@ -383,23 +430,32 @@ export default function AlertsPage() {
       {/* Add alert modal */}
       {showAddModal && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
-          <div className="card max-w-lg w-full p-6">
+          <div
+            className="card max-w-lg w-full p-6 max-h-full overflow-y-auto"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={fieldId('title')}
+          >
             <div className="flex items-center justify-between mb-6">
-              <h2 className="text-lg font-bold text-gray-100">
+              <h2 id={fieldId('title')} className="text-lg font-bold text-gray-100">
                 Add New Alert
               </h2>
               <button
-                onClick={() => setShowAddModal(false)}
+                type="button"
+                onClick={closeModal}
+                aria-label="Close"
                 className="text-gray-500 hover:text-gray-300 transition-colors"
               >
-                <X className="w-5 h-5" />
+                <X className="w-5 h-5" aria-hidden="true" />
               </button>
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-4">
               <div>
-                <label className="label-text">Alert Name</label>
+                <label htmlFor={fieldId('name')} className="label-text">Alert Name</label>
                 <input
+                  id={fieldId('name')}
+                  autoFocus
                   type="text"
                   value={formData.name}
                   onChange={(e) =>
@@ -411,8 +467,8 @@ export default function AlertsPage() {
                 />
               </div>
 
-              <div>
-                <label className="label-text">Alert Type</label>
+              <div role="group" aria-labelledby={fieldId('type')}>
+                <span id={fieldId('type')} className="label-text">Alert Type</span>
                 <div className="grid grid-cols-4 gap-2">
                   {Object.entries(alertTypeLabels).map(([type, label]) => {
                     const TypeIcon = alertTypeIcons[type] || Bell;
@@ -427,6 +483,7 @@ export default function AlertsPage() {
                             config: {},
                           })
                         }
+                        aria-pressed={formData.alert_type === type}
                         className={clsx(
                           'flex flex-col items-center gap-1.5 p-3 rounded-lg border text-sm transition-all',
                           formData.alert_type === type
@@ -445,9 +502,11 @@ export default function AlertsPage() {
               {/* Dynamic config fields */}
               {configFields.map((field) => (
                 <div key={field.key}>
-                  <label className="label-text">{field.label}</label>
+                  <label htmlFor={fieldId(`config-${field.key}`)} className="label-text">{field.label}</label>
                   <input
+                    id={fieldId(`config-${field.key}`)}
                     type={field.type || 'text'}
+                    autoComplete="off"
                     value={(formData.config[field.key] as string) || ''}
                     onChange={(e) =>
                       setFormData({
@@ -475,8 +534,9 @@ export default function AlertsPage() {
 
                 <div className="space-y-3">
                   <div>
-                    <label className="label-text">Protocol</label>
+                    <label htmlFor={fieldId('protocol')} className="label-text">Protocol</label>
                     <select
+                      id={fieldId('protocol')}
                       value={formData.conditions.protocol || ''}
                       onChange={(e) =>
                         setFormData({
@@ -487,7 +547,7 @@ export default function AlertsPage() {
                       className="input-field w-full"
                     >
                       <option value="">All protocols</option>
-                      {protocolOptions.filter(Boolean).map((p) => (
+                      {EVENT_PROTOCOLS.map((p) => (
                         <option key={p} value={p}>
                           {p.toUpperCase()}
                         </option>
@@ -495,8 +555,8 @@ export default function AlertsPage() {
                     </select>
                   </div>
 
-                  <div>
-                    <label className="label-text">Severity</label>
+                  <div role="group" aria-labelledby={fieldId('severity')}>
+                    <span id={fieldId('severity')} className="label-text">Severity</span>
                     <div className="flex flex-wrap gap-2">
                       {severityOptions.map((sev) => {
                         const selected = formData.conditions.severity?.includes(sev) ?? false;
@@ -517,6 +577,7 @@ export default function AlertsPage() {
                                 },
                               });
                             }}
+                            aria-pressed={selected}
                             className={clsx(
                               'px-3 py-1.5 rounded-md text-xs font-medium border transition-colors',
                               selected
@@ -537,8 +598,9 @@ export default function AlertsPage() {
                   </div>
 
                   <div>
-                    <label className="label-text">Event Type</label>
+                    <label htmlFor={fieldId('event-type')} className="label-text">Event Type</label>
                     <select
+                      id={fieldId('event-type')}
                       value={formData.conditions.event_type || ''}
                       onChange={(e) =>
                         setFormData({
@@ -549,9 +611,9 @@ export default function AlertsPage() {
                       className="input-field w-full"
                     >
                       <option value="">All events</option>
-                      {eventTypeOptions.filter(Boolean).map((et) => (
+                      {EVENT_TYPES.map((et) => (
                         <option key={et} value={et}>
-                          {et.replace(/_/g, ' ')}
+                          {formatEventType(et)}
                         </option>
                       ))}
                     </select>
@@ -562,6 +624,7 @@ export default function AlertsPage() {
               <div className="flex items-center gap-3">
                 <label className="relative inline-flex items-center cursor-pointer">
                   <input
+                    id={fieldId('enabled')}
                     type="checkbox"
                     checked={formData.enabled}
                     onChange={(e) =>
@@ -571,10 +634,16 @@ export default function AlertsPage() {
                   />
                   <div className="w-9 h-5 bg-gray-700 rounded-full peer peer-checked:bg-amber-500 transition-colors after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-full" />
                 </label>
-                <span className="text-sm text-gray-300">
+                <label htmlFor={fieldId('enabled')} className="text-sm text-gray-300 cursor-pointer">
                   Enable immediately
-                </span>
+                </label>
               </div>
+
+              {formError && (
+                <p role="alert" className="text-sm text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">
+                  {formError}
+                </p>
+              )}
 
               <div className="flex items-center gap-3 pt-2">
                 <button
@@ -586,7 +655,7 @@ export default function AlertsPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setShowAddModal(false)}
+                  onClick={closeModal}
                   className="btn-secondary text-sm"
                 >
                   Cancel

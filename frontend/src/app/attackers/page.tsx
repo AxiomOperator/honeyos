@@ -1,7 +1,9 @@
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useId, useState, useCallback } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Filter,
   Download,
@@ -15,10 +17,11 @@ import {
 import { useStore } from '@/stores/useStore';
 import ProtocolBadge from '@/components/ui/ProtocolBadge';
 import { formatDate, formatRelativeTime, formatNumber } from '@/utils/formatters';
-import { useUrlFilters } from '@/utils/useUrlFilters';
+import { useDebouncedUrlParam, useUrlFilters } from '@/utils/useUrlFilters';
+import { getAllAttackers } from '@/lib/api';
+import { PROTOCOLS } from '@/lib/constants';
+import { csvDocument, downloadCsv } from '@/lib/csv';
 import clsx from 'clsx';
-
-const PROTOCOLS = ['ssh', 'http', 'https', 'telnet', 'ftp', 'mysql', 'postgresql', 'dns', 'smb', 'rdp'];
 
 export default function AttackersPage() {
   const {
@@ -29,15 +32,30 @@ export default function AttackersPage() {
     attackersLoading,
     attackersError,
     fetchAttackers,
-  } = useStore();
+  } = useStore(
+    useShallow((s) => ({
+      attackers: s.attackers,
+      attackersTotal: s.attackersTotal,
+      attackersPage: s.attackersPage,
+      attackersPages: s.attackersPages,
+      attackersLoading: s.attackersLoading,
+      attackersError: s.attackersError,
+      fetchAttackers: s.fetchAttackers,
+    }))
+  );
 
   const router = useRouter();
   const { getParam, setParam, clearParams } = useUrlFilters();
   const [showFilters, setShowFilters] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const ids = { protocol: useId(), search: useId(), sort: useId() };
 
   const filterProtocol = getParam('protocol');
   const filterSearch = getParam('search');
   const filterSortBy = getParam('sort_by') || 'last_seen';
+  // The box updates instantly; the URL (and the fetch) follows after 300ms.
+  const [searchInput, setSearchInput] = useDebouncedUrlParam('search', 300);
 
   const loadAttackers = useCallback(
     (page: number = 1) => {
@@ -66,31 +84,36 @@ export default function AttackersPage() {
 
   const hasActiveFilters = filterProtocol || filterSearch;
 
-  const handleExport = () => {
-    const csv = [
-      ['IP Address', 'Event Count', 'First Seen', 'Last Seen', 'Protocols', 'Country', 'City', 'Organization', 'ISP'].join(','),
-      ...attackers.map((a) =>
-        [
+  // Exports every attacker matching the filters, not just the visible page.
+  const handleExport = async () => {
+    setExporting(true);
+    setExportError(null);
+    try {
+      const all = await getAllAttackers({
+        protocol: filterProtocol || undefined,
+        search: filterSearch || undefined,
+        sort_by: filterSortBy,
+      });
+      const csv = csvDocument([
+        ['IP Address', 'Event Count', 'First Seen', 'Last Seen', 'Protocols', 'Country', 'City', 'Organization', 'ISP'],
+        ...all.map((a) => [
           a.ip,
           a.event_count,
           a.first_seen,
           a.last_seen,
-          `"${a.protocols.join('; ')}"`,
-          a.country || '',
-          a.city || '',
-          a.org || '',
-          a.isp || '',
-        ].join(',')
-      ),
-    ].join('\n');
-
-    const blob = new Blob([csv], { type: 'text/csv' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `honeyos-attackers-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+          a.protocols,
+          a.country,
+          a.city,
+          a.org,
+          a.isp,
+        ]),
+      ]);
+      downloadCsv(`honeyos-attackers-${new Date().toISOString().slice(0, 10)}.csv`, csv);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Export failed');
+    } finally {
+      setExporting(false);
+    }
   };
 
   return (
@@ -115,14 +138,22 @@ export default function AttackersPage() {
             Filters
           </button>
           <button
+            type="button"
             onClick={handleExport}
-            className="btn-secondary flex items-center gap-2 text-sm"
+            disabled={exporting}
+            className="btn-secondary flex items-center gap-2 text-sm disabled:opacity-50"
           >
-            <Download className="w-4 h-4" />
-            Export
+            <Download className="w-4 h-4" aria-hidden="true" />
+            {exporting ? 'Exporting...' : 'Export'}
           </button>
         </div>
       </div>
+
+      {exportError && (
+        <div role="alert" className="card p-4 border-red-500/30 bg-red-500/5 text-red-400 text-sm">
+          Export failed: {exportError}
+        </div>
+      )}
 
       {/* Filters */}
       {showFilters && (
@@ -141,8 +172,9 @@ export default function AttackersPage() {
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             <div>
-              <label className="label-text">Protocol</label>
+              <label htmlFor={ids.protocol} className="label-text">Protocol</label>
               <select
+                id={ids.protocol}
                 value={filterProtocol}
                 onChange={(e) => handleFilterChange('protocol', e.target.value)}
                 className="select-field w-full"
@@ -156,21 +188,23 @@ export default function AttackersPage() {
               </select>
             </div>
             <div>
-              <label className="label-text">Search IP</label>
+              <label htmlFor={ids.search} className="label-text">Search IP</label>
               <div className="relative">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-500" />
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-500" aria-hidden="true" />
                 <input
-                  type="text"
-                  value={filterSearch}
-                  onChange={(e) => handleFilterChange('search', e.target.value)}
+                  id={ids.search}
+                  type="search"
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
                   placeholder="Filter by IP address..."
                   className="input-field w-full pl-9"
                 />
               </div>
             </div>
             <div>
-              <label className="label-text">Sort By</label>
+              <label htmlFor={ids.sort} className="label-text">Sort By</label>
               <select
+                id={ids.sort}
                 value={filterSortBy}
                 onChange={(e) => handleFilterChange('sort_by', e.target.value)}
                 className="select-field w-full"
@@ -242,11 +276,20 @@ export default function AttackersPage() {
                     <tr
                       key={attacker.ip}
                       className="cursor-pointer hover:bg-[#1c1c28] transition-colors"
-                      onClick={() => router.push(`/attackers/${attacker.ip}`)}
+                      onClick={() => router.push(`/attackers/${encodeURIComponent(attacker.ip)}`)}
                     >
                       <td className="px-4 py-3 text-sm font-mono text-amber-400">
                         <div className="flex items-center gap-2">
-                          {attacker.ip}
+                          {/* A real link: reachable by keyboard and can be
+                              opened in a new tab. The row click is a mouse
+                              convenience on top. */}
+                          <Link
+                            href={`/attackers/${encodeURIComponent(attacker.ip)}`}
+                            onClick={(e) => e.stopPropagation()}
+                            className="hover:underline focus-visible:underline"
+                          >
+                            {attacker.ip}
+                          </Link>
                           {attacker.throttled && attacker.throttled.length > 0 && (
                             <span
                               className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase tracking-wider bg-red-500/15 text-red-400 border border-red-500/30"

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { useParams } from 'next/navigation';
 import {
   Terminal,
   Clock,
@@ -10,9 +11,10 @@ import {
 } from 'lucide-react';
 import ProtocolBadge from '@/components/ui/ProtocolBadge';
 import SessionPlayer from '@/components/shared/SessionPlayer';
-import { formatDate, formatDuration } from '@/utils/formatters';
-import { getSession, getFeatures, identifyMalware } from '@/lib/api';
+import { formatDate, formatDuration, revealControlChars, safeExternalUrl } from '@/utils/formatters';
+import { ApiRequestError, getSession, getFeatures, identifyMalware } from '@/lib/api';
 import type { Session } from '@/lib/api';
+import { useStore } from '@/stores/useStore';
 import clsx from 'clsx';
 
 const statusConfig: Record<string, { bg: string; text: string; dot: string }> = {
@@ -33,26 +35,39 @@ const statusConfig: Record<string, { bg: string; text: string; dot: string }> = 
   },
 };
 
-export default function SessionDetailPage({
-  params,
-}: {
-  params: { id: string };
-}) {
-  const { id } = params;
-  const [session, setSession] = useState<Session | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+interface LoadResult {
+  id: string;
+  session: Session | null;
+  error: string | null;
+}
+
+export default function SessionDetailPage() {
+  // Next 16 passes `params` to pages as a Promise; reading it synchronously
+  // yields undefined. useParams() is the client-component way to get it.
+  const { id } = useParams<{ id: string }>();
+  const readOnly = useStore((s) => s.readOnly);
+  const [result, setResult] = useState<LoadResult | null>(null);
   const [threatfoxAvailable, setThreatfoxAvailable] = useState<boolean | null>(null);
-  const [threatChecking, setThreatChecking] = useState(false);
-  const [threatError, setThreatError] = useState(false);
+  const [threatFailure, setThreatFailure] = useState<{ id: string; message: string } | null>(null);
 
   useEffect(() => {
-    setLoading(true);
-    setError(null);
+    let cancelled = false;
     getSession(id)
-      .then((data) => setSession(data))
-      .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load session'))
-      .finally(() => setLoading(false));
+      .then((data) => {
+        if (!cancelled) setResult({ id, session: data, error: null });
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setResult({
+            id,
+            session: null,
+            error: err instanceof Error ? err.message : 'Failed to load session',
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [id]);
 
   useEffect(() => {
@@ -61,24 +76,45 @@ export default function SessionDetailPage({
       .catch(() => setThreatfoxAvailable(false));
   }, []);
 
-  // Auto-trigger threat intel check when key is available and no cached results
+  // A result for a different id is stale: we are still loading this one.
+  const loading = !result || result.id !== id;
+  const session = loading ? null : result.session;
+  const error = loading ? null : result.error;
+
+  const sessionId = session?.id;
+  const hasThreatIntel = !!session?.threat_intel;
+  // Read-only (demo) instances do not spend the operator's abuse.ch quota.
+  const canCheckThreats = threatfoxAvailable === true && !readOnly;
+  const threatError =
+    sessionId && threatFailure?.id === sessionId ? threatFailure.message : null;
+  const threatChecking = !!sessionId && !hasThreatIntel && canCheckThreats && !threatError;
+
+  // Auto-trigger threat intel check when a key is available and there are
+  // no cached results.
   useEffect(() => {
-    if (!session || session.threat_intel || !threatfoxAvailable || threatChecking) return;
+    if (!sessionId || hasThreatIntel || !canCheckThreats) return;
     let cancelled = false;
-    setThreatChecking(true);
-    setThreatError(false);
-    identifyMalware(session.id)
-      .then((result) => {
-        if (!cancelled) setSession((s) => s ? { ...s, threat_intel: result } : s);
+    identifyMalware(sessionId)
+      .then((intel) => {
+        if (cancelled) return;
+        setResult((r) =>
+          r && r.session && r.session.id === sessionId
+            ? { ...r, session: { ...r.session, threat_intel: intel } }
+            : r
+        );
       })
-      .catch(() => {
-        if (!cancelled) setThreatError(true);
-      })
-      .finally(() => {
-        if (!cancelled) setThreatChecking(false);
+      .catch((err) => {
+        if (cancelled) return;
+        const message =
+          err instanceof ApiRequestError && err.status === 409
+            ? 'A threat intelligence lookup for this session is already running. Reload the page in a moment to see the results.'
+            : 'Failed to check threat intelligence';
+        setThreatFailure({ id: sessionId, message });
       });
-    return () => { cancelled = true; };
-  }, [session?.id, session?.threat_intel, threatfoxAvailable]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, hasThreatIntel, canCheckThreats]);
 
   if (loading) {
     return (
@@ -229,8 +265,8 @@ export default function SessionDetailPage({
                 <tbody className="divide-y divide-[#2a2a3a]/50">
                   {session.file_transfers.map((ft, idx) => (
                     <tr key={idx} className="hover:bg-[#1c1c28]">
-                      <td className="px-5 py-3 text-sm font-mono text-gray-300">
-                        {ft.filename}
+                      <td className="px-5 py-3 text-sm font-mono text-gray-300 break-all">
+                        {revealControlChars(ft.filename, { multiline: false })}
                       </td>
                       <td className="px-5 py-3 text-sm text-gray-400">
                         {ft.direction}
@@ -273,6 +309,10 @@ export default function SessionDetailPage({
               Set <code className="text-gray-400">ABUSECH_API_KEY</code> in your environment
             </p>
           </div>
+        ) : readOnly && !session.threat_intel ? (
+          <div className="px-5 py-8 text-center text-sm text-gray-500">
+            Threat intelligence lookups are disabled in read-only mode
+          </div>
         ) : threatChecking || threatfoxAvailable === null ? (
           <div className="px-5 py-8 text-center">
             <div className="inline-block w-5 h-5 border-2 border-amber-500/30 border-t-amber-500 rounded-full animate-spin" />
@@ -282,7 +322,7 @@ export default function SessionDetailPage({
           </div>
         ) : threatError ? (
           <div className="px-5 py-8 text-center text-sm text-gray-500">
-            Failed to check threat intelligence
+            {threatError}
           </div>
         ) : session.threat_intel ? (
           <>
@@ -315,20 +355,25 @@ export default function SessionDetailPage({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#2a2a3a]/50">
-                    {session.threat_intel.matches.map((m, idx) => (
+                    {session.threat_intel.matches.map((m, idx) => {
+                      // References come from third-party submissions: only
+                      // link real http(s) URLs.
+                      const referenceUrl = safeExternalUrl(m.reference);
+                      const iocText = revealControlChars(m.ioc, { multiline: false });
+                      return (
                       <tr key={idx} className="hover:bg-[#1c1c28]">
-                        <td className="px-5 py-3 text-sm font-mono text-amber-400">
-                          {m.reference ? (
+                        <td className="px-5 py-3 text-sm font-mono text-amber-400 break-all">
+                          {referenceUrl ? (
                             <a
-                              href={m.reference}
+                              href={referenceUrl}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="hover:underline"
                             >
-                              {m.ioc}
+                              {iocText}
                             </a>
                           ) : (
-                            m.ioc
+                            iocText
                           )}
                         </td>
                         <td className="px-5 py-3 text-sm">
@@ -368,7 +413,8 @@ export default function SessionDetailPage({
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -385,6 +431,13 @@ export default function SessionDetailPage({
             <div className="px-5 py-3 border-t border-[#2a2a3a] text-xs text-gray-600">
               Analyzed {formatDate(session.threat_intel.analyzed_at)} via
               abuse.ch (ThreatFox + URLhaus)
+              {session.threat_intel.truncated && (
+                <span className="block mt-1 text-amber-500/80">
+                  This session contained more indicators than are looked up
+                  per session; only the first{' '}
+                  {session.threat_intel.iocs_searched.length} were checked.
+                </span>
+              )}
             </div>
           </>
         ) : null}

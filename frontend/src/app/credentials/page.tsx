@@ -1,19 +1,24 @@
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useId, useState, useCallback } from 'react';
 import {
-  KeyRound,
   Filter,
   Download,
   X,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '@/stores/useStore';
 import ProtocolBadge from '@/components/ui/ProtocolBadge';
-import { formatNumber } from '@/utils/formatters';
+import { formatNumber, revealControlChars } from '@/utils/formatters';
 import { useUrlFilters } from '@/utils/useUrlFilters';
+import { type CsvValue, csvDocument, downloadCsv } from '@/lib/csv';
 import clsx from 'clsx';
 
+// Protocols whose honeypots capture credentials.
 const PROTOCOLS = ['ssh', 'telnet', 'ftp', 'mysql', 'postgresql', 'smb', 'rdp'];
+
+/** Credentials are attacker-chosen: show hidden characters visibly. */
+const shown = (text: string) => revealControlChars(text, { multiline: false });
 
 export default function CredentialsPage() {
   const {
@@ -21,7 +26,15 @@ export default function CredentialsPage() {
     credentialsLoading,
     credentialsError,
     fetchCredentials,
-  } = useStore();
+  } = useStore(
+    useShallow((s) => ({
+      credentials: s.credentials,
+      credentialsLoading: s.credentialsLoading,
+      credentialsError: s.credentialsError,
+      fetchCredentials: s.fetchCredentials,
+    }))
+  );
+  const protocolSelectId = useId();
 
   const { getParam, setParam, clearParams } = useUrlFilters();
   const protocol = getParam('protocol');
@@ -41,47 +54,29 @@ export default function CredentialsPage() {
 
   const hasActiveFilters = !!protocol;
 
+  // Usernames and passwords are chosen by attackers: csvDocument quotes every
+  // cell and neutralises anything a spreadsheet would run as a formula.
   const handleExport = () => {
     if (!credentials) return;
 
-    const sections: string[] = [];
+    const rows: CsvValue[][] = [
+      ['Top Usernames'],
+      ['Rank', 'Username', 'Count', 'Protocols'],
+      ...credentials.top_usernames.map((u, i) => [i + 1, u.username, u.count, u.protocols]),
+      [],
+      ['Top Passwords'],
+      ['Rank', 'Password', 'Count'],
+      ...credentials.top_passwords.map((p, i) => [i + 1, p.password, p.count]),
+      [],
+      ['Top Combinations'],
+      ['Rank', 'Username', 'Password', 'Count', 'Protocols'],
+      ...credentials.top_combos.map((c, i) => [i + 1, c.username, c.password, c.count, c.protocols]),
+    ];
 
-    // Usernames section
-    sections.push('--- Top Usernames ---');
-    sections.push(['Rank', 'Username', 'Count', 'Protocols'].join(','));
-    credentials.top_usernames.forEach((u, i) => {
-      sections.push(
-        [i + 1, `"${u.username}"`, u.count, `"${u.protocols.join('; ')}"`].join(',')
-      );
-    });
-
-    sections.push('');
-
-    // Passwords section
-    sections.push('--- Top Passwords ---');
-    sections.push(['Rank', 'Password', 'Count'].join(','));
-    credentials.top_passwords.forEach((p, i) => {
-      sections.push([i + 1, `"${p.password}"`, p.count].join(','));
-    });
-
-    sections.push('');
-
-    // Combos section
-    sections.push('--- Top Combinations ---');
-    sections.push(['Rank', 'Username', 'Password', 'Count', 'Protocols'].join(','));
-    credentials.top_combos.forEach((c, i) => {
-      sections.push(
-        [i + 1, `"${c.username}"`, `"${c.password}"`, c.count, `"${c.protocols.join('; ')}"`].join(',')
-      );
-    });
-
-    const blob = new Blob([sections.join('\n')], { type: 'text/csv' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `honeyos-credentials-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadCsv(
+      `honeyos-credentials-${new Date().toISOString().slice(0, 10)}.csv`,
+      csvDocument(rows)
+    );
   };
 
   return (
@@ -132,8 +127,9 @@ export default function CredentialsPage() {
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             <div>
-              <label className="label-text">Protocol</label>
+              <label htmlFor={protocolSelectId} className="label-text">Protocol</label>
               <select
+                id={protocolSelectId}
                 value={protocol}
                 onChange={(e) => setParam('protocol', e.target.value)}
                 className="select-field w-full"
@@ -202,7 +198,7 @@ export default function CredentialsPage() {
                       <tr key={u.username} className="hover:bg-[#1c1c28] transition-colors">
                         <td className="px-4 py-2 text-sm text-gray-500">{i + 1}</td>
                         <td className="px-4 py-2">
-                          <div className="text-sm font-mono text-amber-400">{u.username}</div>
+                          <div className="text-sm font-mono text-amber-400">{shown(u.username)}</div>
                           {u.protocols.length > 0 && (
                             <div className="flex flex-wrap gap-1 mt-1">
                               {u.protocols.map((p) => (
@@ -258,7 +254,7 @@ export default function CredentialsPage() {
                     credentials.top_passwords.map((p, i) => (
                       <tr key={p.password} className="hover:bg-[#1c1c28] transition-colors">
                         <td className="px-4 py-2 text-sm text-gray-500">{i + 1}</td>
-                        <td className="px-4 py-2 text-sm font-mono text-amber-400">{p.password}</td>
+                        <td className="px-4 py-2 text-sm font-mono text-amber-400">{shown(p.password)}</td>
                         <td className="px-4 py-2 text-sm font-mono text-gray-300 text-right">
                           {formatNumber(p.count)}
                         </td>
@@ -313,7 +309,7 @@ export default function CredentialsPage() {
                       >
                         <td className="px-4 py-2 text-sm text-gray-500">{i + 1}</td>
                         <td className="px-4 py-2">
-                          <div className="text-sm font-mono text-amber-400">{c.username}</div>
+                          <div className="text-sm font-mono text-amber-400">{shown(c.username)}</div>
                           {c.protocols.length > 0 && (
                             <div className="flex flex-wrap gap-1 mt-1">
                               {c.protocols.map((p) => (
@@ -322,7 +318,7 @@ export default function CredentialsPage() {
                             </div>
                           )}
                         </td>
-                        <td className="px-4 py-2 text-sm font-mono text-amber-400">{c.password}</td>
+                        <td className="px-4 py-2 text-sm font-mono text-amber-400">{shown(c.password)}</td>
                         <td className="px-4 py-2 text-sm font-mono text-gray-300 text-right">
                           {formatNumber(c.count)}
                         </td>

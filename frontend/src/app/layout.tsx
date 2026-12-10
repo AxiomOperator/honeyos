@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { connection } from 'next/server';
 import { Inter } from 'next/font/google';
 import './globals.css';
 import AuthGate from '@/components/shared/AuthGate';
@@ -20,13 +21,27 @@ export const metadata: Metadata = {
   manifest: '/site.webmanifest',
 };
 
-export default function RootLayout({
+/**
+ * Serialise a string for an inline <script>. JSON.stringify alone does not
+ * stop "</script>" or "<!--" inside the value from ending the script
+ * element, so angle brackets are escaped too. (The line and paragraph
+ * separators are legal in string literals since ES2019.)
+ */
+function inlineScriptString(value: string): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e');
+}
+
+export default async function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
-  // Runtime API URL override — NOT a NEXT_PUBLIC_ var, so it's read at
-  // request time by this server component rather than baked in at build.
+  // Runtime API URL override. Without connection() Next prerenders this
+  // layout at build time and API_URL is frozen into the image; awaiting it
+  // makes every page render per request so the container's environment wins.
+  await connection();
   const apiUrl = process.env.API_URL || '';
 
   return (
@@ -37,7 +52,7 @@ export default function RootLayout({
         {apiUrl && (
           <script
             dangerouslySetInnerHTML={{
-              __html: `window.__HONEYOS_API_URL__=${JSON.stringify(apiUrl)};`,
+              __html: `window.__HONEYOS_API_URL__=${inlineScriptString(apiUrl)};`,
             }}
           />
         )}

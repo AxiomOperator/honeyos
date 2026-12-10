@@ -11,8 +11,8 @@ import {
   HardDrive,
   Wifi,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '@/stores/useStore';
-import type { Honeypot } from '@/lib/api';
 import { formatRelativeTime, formatNumber } from '@/utils/formatters';
 import clsx from 'clsx';
 
@@ -46,7 +46,14 @@ export default function HoneypotsPage() {
     honeypotsLoading,
     honeypotsError,
     fetchHoneypots,
-  } = useStore();
+  } = useStore(
+    useShallow((s) => ({
+      honeypots: s.honeypots,
+      honeypotsLoading: s.honeypotsLoading,
+      honeypotsError: s.honeypotsError,
+      fetchHoneypots: s.fetchHoneypots,
+    }))
+  );
 
   useEffect(() => {
     fetchHoneypots();

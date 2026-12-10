@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useEffect, useState, useCallback, useRef } from 'react';
+import React, { useEffect, useId, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Filter,
   Download,
@@ -12,23 +13,15 @@ import {
 import { useStore } from '@/stores/useStore';
 import SeverityBadge from '@/components/ui/SeverityBadge';
 import ProtocolBadge from '@/components/ui/ProtocolBadge';
-import { formatDate, formatRelativeTime, truncateText } from '@/utils/formatters';
+import { formatDate, formatRelativeTime, revealControlChars, truncateText } from '@/utils/formatters';
 import { useUrlFilters } from '@/utils/useUrlFilters';
-import { getEvent, getBaseUrl } from '@/lib/api';
+import { getEvent, getEventsExportUrl } from '@/lib/api';
 import type { Event } from '@/lib/api';
+import { EVENT_PROTOCOLS, EVENT_TYPES, SEVERITIES, formatEventType } from '@/lib/constants';
 import clsx from 'clsx';
 
-const EVENT_TYPES = [
-  'connection',
-  'login_attempt',
-  'command',
-  'file_transfer',
-  'scan',
-  'brute_force',
-];
-
-const PROTOCOLS = ['ssh', 'http', 'https', 'telnet', 'ftp', 'mysql', 'postgresql', 'smb', 'rdp', 'dns', 'canary'];
-const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export default function EventsPage() {
   const {
@@ -39,14 +32,36 @@ export default function EventsPage() {
     eventsLoading,
     eventsError,
     fetchEvents,
-  } = useStore();
+  } = useStore(
+    useShallow((s) => ({
+      events: s.events,
+      eventsTotal: s.eventsTotal,
+      eventsPage: s.eventsPage,
+      eventsPages: s.eventsPages,
+      eventsLoading: s.eventsLoading,
+      eventsError: s.eventsError,
+      fetchEvents: s.fetchEvents,
+    }))
+  );
 
   const { searchParams, getParam, setParam, clearParams } = useUrlFilters();
   const linkedEventId = searchParams.get('event');
   const [selectedEvent, setSelectedEvent] = useState<Event | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
+  const [linkedEventError, setLinkedEventError] = useState<string | null>(null);
   const [showFilters, setShowFilters] = useState(true);
   const panelRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  // Element that had focus before the panel opened, to restore on close.
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const panelTitleId = useId();
+  const ids = {
+    eventType: useId(),
+    protocol: useId(),
+    severity: useId(),
+    startDate: useId(),
+    endDate: useId(),
+  };
 
   const filterEventType = getParam('event_type');
   const filterProtocol = getParam('protocol');
@@ -76,37 +91,67 @@ export default function EventsPage() {
   // Fetch and open the linked event from ?event=id
   useEffect(() => {
     if (!linkedEventId) return;
+    let cancelled = false;
     getEvent(linkedEventId)
       .then((e) => {
+        if (cancelled) return;
+        returnFocusRef.current = document.activeElement as HTMLElement | null;
+        setLinkedEventError(null);
         setSelectedEvent(e);
         setPanelOpen(true);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          setLinkedEventError(err instanceof Error ? err.message : 'Failed to load event');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [linkedEventId]);
 
-  // Close panel on Escape
-  useEffect(() => {
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closePanel();
-    };
-    if (panelOpen) {
-      document.addEventListener('keydown', handleKey);
-      return () => document.removeEventListener('keydown', handleKey);
-    }
-  }, [panelOpen]);
-
   const openPanel = (event: Event) => {
+    returnFocusRef.current = document.activeElement as HTMLElement | null;
     setSelectedEvent(event);
     setPanelOpen(true);
   };
 
-  const closePanel = () => {
+  const closePanel = useCallback(() => {
     setPanelOpen(false);
     // Clear the ?event= param if present
     if (linkedEventId) {
       setParam('event', '');
     }
-  };
+    returnFocusRef.current?.focus();
+    returnFocusRef.current = null;
+  }, [linkedEventId, setParam]);
+
+  // While the panel is open: move focus into it, close on Escape, and keep
+  // Tab cycling inside it (it is a modal dialog).
+  useEffect(() => {
+    if (!panelOpen) return;
+    closeButtonRef.current?.focus();
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closePanel();
+        return;
+      }
+      if (e.key !== 'Tab' || !panelRef.current) return;
+      const focusable = Array.from(panelRef.current.querySelectorAll<HTMLElement>(FOCUSABLE));
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleKey);
+    return () => document.removeEventListener('keydown', handleKey);
+  }, [panelOpen, closePanel]);
 
   const handleFilterChange = (key: string, value: string) => {
     setParam(key, value);
@@ -118,15 +163,16 @@ export default function EventsPage() {
 
   const hasActiveFilters = filterEventType || filterProtocol || filterSeverity || filterStartDate || filterEndDate;
 
+  // Server-side export: covers every matching event, not just this page.
   const handleExport = () => {
-    const params = new URLSearchParams();
-    if (filterEventType) params.set('event_type', filterEventType);
-    if (filterProtocol) params.set('protocol', filterProtocol);
-    if (filterSeverity) params.set('severity', filterSeverity);
-    if (filterStartDate) params.set('start_date', filterStartDate);
-    if (filterEndDate) params.set('end_date', filterEndDate);
-    const qs = params.toString();
-    window.open(`${getBaseUrl()}/api/events/export${qs ? `?${qs}` : ''}`, '_blank');
+    const url = getEventsExportUrl({
+      event_type: filterEventType,
+      protocol: filterProtocol,
+      severity: filterSeverity,
+      start_date: filterStartDate,
+      end_date: filterEndDate,
+    });
+    window.open(url, '_blank', 'noopener');
   };
 
   return (
@@ -177,8 +223,9 @@ export default function EventsPage() {
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <div>
-              <label className="label-text">Event Type</label>
+              <label htmlFor={ids.eventType} className="label-text">Event Type</label>
               <select
+                id={ids.eventType}
                 value={filterEventType}
                 onChange={(e) => handleFilterChange('event_type', e.target.value)}
                 className="select-field w-full"
@@ -186,20 +233,21 @@ export default function EventsPage() {
                 <option value="">All types</option>
                 {EVENT_TYPES.map((t) => (
                   <option key={t} value={t}>
-                    {t.replace('_', ' ')}
+                    {formatEventType(t)}
                   </option>
                 ))}
               </select>
             </div>
             <div>
-              <label className="label-text">Protocol</label>
+              <label htmlFor={ids.protocol} className="label-text">Protocol</label>
               <select
+                id={ids.protocol}
                 value={filterProtocol}
                 onChange={(e) => handleFilterChange('protocol', e.target.value)}
                 className="select-field w-full"
               >
                 <option value="">All protocols</option>
-                {PROTOCOLS.map((p) => (
+                {EVENT_PROTOCOLS.map((p) => (
                   <option key={p} value={p}>
                     {p.toUpperCase()}
                   </option>
@@ -207,8 +255,9 @@ export default function EventsPage() {
               </select>
             </div>
             <div>
-              <label className="label-text">Severity</label>
+              <label htmlFor={ids.severity} className="label-text">Severity</label>
               <select
+                id={ids.severity}
                 value={filterSeverity}
                 onChange={(e) => handleFilterChange('severity', e.target.value)}
                 className="select-field w-full"
@@ -222,8 +271,9 @@ export default function EventsPage() {
               </select>
             </div>
             <div>
-              <label className="label-text">Start Date</label>
+              <label htmlFor={ids.startDate} className="label-text">Start Date</label>
               <input
+                id={ids.startDate}
                 type="date"
                 value={filterStartDate}
                 onChange={(e) => handleFilterChange('start_date', e.target.value)}
@@ -231,8 +281,9 @@ export default function EventsPage() {
               />
             </div>
             <div>
-              <label className="label-text">End Date</label>
+              <label htmlFor={ids.endDate} className="label-text">End Date</label>
               <input
+                id={ids.endDate}
                 type="date"
                 value={filterEndDate}
                 onChange={(e) => handleFilterChange('end_date', e.target.value)}
@@ -245,8 +296,13 @@ export default function EventsPage() {
 
       {/* Error */}
       {eventsError && (
-        <div className="card p-4 border-red-500/30 bg-red-500/5 text-red-400 text-sm">
+        <div role="alert" className="card p-4 border-red-500/30 bg-red-500/5 text-red-400 text-sm">
           {eventsError}
+        </div>
+      )}
+      {linkedEventError && (
+        <div role="alert" className="card p-4 border-red-500/30 bg-red-500/5 text-red-400 text-sm">
+          Could not open the linked event: {linkedEventError}
         </div>
       )}
 
@@ -308,10 +364,23 @@ export default function EventsPage() {
                       onClick={() => openPanel(event)}
                     >
                       <td className="px-4 py-3 text-sm text-gray-400 whitespace-nowrap">
-                        {formatDate(event.timestamp, 'MMM d, HH:mm:ss')}
+                        {/* The button makes the row reachable by keyboard;
+                            the row click is a mouse convenience. */}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openPanel(event);
+                          }}
+                          className="text-left hover:text-gray-200 focus-visible:text-gray-200"
+                          aria-haspopup="dialog"
+                          aria-label={`View ${formatEventType(event.event_type)} event from ${event.source_ip} at ${formatDate(event.timestamp)}`}
+                        >
+                          {formatDate(event.timestamp, 'MMM d, HH:mm:ss')}
+                        </button>
                       </td>
                       <td className="px-4 py-3 text-sm text-gray-300">
-                        {event.event_type.replace('_', ' ')}
+                        {formatEventType(event.event_type)}
                       </td>
                       <td className="px-4 py-3">
                         <ProtocolBadge protocol={event.protocol} />
@@ -327,7 +396,7 @@ export default function EventsPage() {
                       </td>
                       <td className="px-4 py-3 text-sm text-gray-500 max-w-xs truncate">
                         {event.details
-                          ? truncateText(JSON.stringify(event.details), 60)
+                          ? revealControlChars(truncateText(JSON.stringify(event.details), 60), { multiline: false })
                           : '-'}
                       </td>
                     </tr>
@@ -372,26 +441,33 @@ export default function EventsPage() {
           <div
             className="fixed inset-0 bg-black/40 z-40 transition-opacity"
             onClick={closePanel}
+            aria-hidden="true"
           />
 
           {/* Panel */}
           <div
             ref={panelRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={panelTitleId}
             className="fixed inset-y-0 right-0 z-50 w-full max-w-lg bg-[#12121a] border-l border-[#2a2a3a] shadow-2xl overflow-y-auto animate-slide-in-right"
           >
             {/* Panel header */}
             <div className="sticky top-0 bg-[#12121a] border-b border-[#2a2a3a] px-6 py-4 flex items-center justify-between z-10">
               <div>
-                <h2 className="text-lg font-semibold text-gray-100">Event Detail</h2>
+                <h2 id={panelTitleId} className="text-lg font-semibold text-gray-100">Event Detail</h2>
                 <p className="text-xs text-gray-500 font-mono mt-0.5">
                   {selectedEvent.id}
                 </p>
               </div>
               <button
+                ref={closeButtonRef}
+                type="button"
                 onClick={closePanel}
+                aria-label="Close event detail"
                 className="p-1.5 rounded-lg hover:bg-[#2a2a3a] text-gray-400 hover:text-gray-200 transition-colors"
               >
-                <X className="w-5 h-5" />
+                <X className="w-5 h-5" aria-hidden="true" />
               </button>
             </div>
 
@@ -408,16 +484,16 @@ export default function EventsPage() {
 
               {/* Fields */}
               <div className="space-y-3">
-                <DetailRow label="Event Type" value={selectedEvent.event_type.replace(/_/g, ' ')} />
-                <DetailRow label="Source IP" value={selectedEvent.source_ip} mono link={`/attackers/${selectedEvent.source_ip}`} />
+                <DetailRow label="Event Type" value={formatEventType(selectedEvent.event_type)} />
+                <DetailRow label="Source IP" value={selectedEvent.source_ip} mono link={`/attackers/${encodeURIComponent(selectedEvent.source_ip)}`} />
                 <DetailRow label="Source Port" value={selectedEvent.source_port?.toString() || 'N/A'} mono />
                 <DetailRow label="Destination Port" value={selectedEvent.destination_port?.toString() || 'N/A'} mono />
                 <DetailRow label="Timestamp" value={formatDate(selectedEvent.timestamp)} />
                 {selectedEvent.session_id && (
-                  <DetailRow label="Session" value={selectedEvent.session_id} mono link={`/sessions/${selectedEvent.session_id}`} />
+                  <DetailRow label="Session" value={selectedEvent.session_id} mono link={`/sessions/${encodeURIComponent(selectedEvent.session_id)}`} />
                 )}
                 {selectedEvent.user_agent && (
-                  <DetailRow label="User Agent" value={selectedEvent.user_agent} />
+                  <DetailRow label="User Agent" value={revealControlChars(selectedEvent.user_agent, { multiline: false })} />
                 )}
               </div>
 
@@ -440,7 +516,7 @@ export default function EventsPage() {
                     Raw Payload
                   </span>
                   <pre className="mt-1 text-sm font-mono text-gray-400 bg-[#0a0a0f] rounded-lg p-3 overflow-auto max-h-32">
-                    {selectedEvent.raw_payload}
+                    {revealControlChars(selectedEvent.raw_payload)}
                   </pre>
                 </div>
               )}

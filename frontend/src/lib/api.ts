@@ -5,7 +5,9 @@
  * getBaseUrl() auto-detects the backend URL from the current hostname.
  * Caddy terminates TLS on both :7777 (frontend) and :7778 (backend)
  * so HTTPS works without the backend needing its own certs.
- * Set NEXT_PUBLIC_API_URL to override for non-standard setups.
+ * Set API_URL in the frontend's environment to override this for
+ * non-standard setups; the root layout injects it at request time as
+ * window.__HONEYOS_API_URL__, so no rebuild is needed.
  */
 
 // ---------------------------------------------------------------------------
@@ -45,9 +47,30 @@ export interface ThreatIntel {
   iocs_searched: string[];
   matches: ThreatIntelMatch[];
   analyzed_at: string;
+  /** True when the session had more IOCs than the backend will look up. */
+  truncated?: boolean;
 }
 
-export interface Session {
+/** One recorded keystroke, as stored by backend/services/session_recorder.py. */
+export interface Keystroke {
+  key: string;
+  timestamp: string;
+}
+
+export interface SessionCommand {
+  timestamp: string;
+  command: string;
+  output?: string;
+}
+
+export interface FileTransfer {
+  filename: string;
+  direction: string;
+  size: number;
+}
+
+/** A session as listed by GET /api/sessions: no recordings. */
+export interface SessionSummary {
   id: string;
   source_ip: string;
   protocol: string;
@@ -55,10 +78,16 @@ export interface Session {
   end_time: string | null;
   duration_seconds: number | null;
   commands_count: number;
-  keystrokes: string[] | null;
-  commands: Array<{ timestamp: string; command: string; output?: string }> | null;
-  file_transfers: Array<{ filename: string; direction: string; size: number }> | null;
   status: string;
+  /** Time of the last recorded activity (newer backends only). */
+  last_activity?: string | null;
+}
+
+/** A session as returned by GET /api/sessions/:id, with its recordings. */
+export interface Session extends SessionSummary {
+  keystrokes: Keystroke[] | null;
+  commands: SessionCommand[] | null;
+  file_transfers: FileTransfer[] | null;
   threat_intel: ThreatIntel | null;
 }
 
@@ -114,8 +143,6 @@ export interface DashboardSummary {
   top_attackers: Array<{ ip: string; count: number; last_seen: string; country?: string; country_code?: string; org?: string }>;
   protocol_breakdown: Array<{ protocol: string; count: number }>;
   recent_events: Event[];
-  events_today: number;
-  events_this_week: number;
 }
 
 export interface TimelinePoint {
@@ -304,6 +331,8 @@ export interface AuthStatus {
   authenticated: boolean;
   read_only: boolean;
   readonly_password?: string;
+  /** First-run setup needs the one-time token from the backend logs. */
+  setup_token_required?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -323,7 +352,75 @@ export function getBaseUrl(): string {
   if (typeof window !== 'undefined') {
     return `${window.location.protocol}//${window.location.hostname}:7778`;
   }
-  return 'http://localhost:8000';
+  return 'http://localhost:7778';
+}
+
+/**
+ * Thrown by fetchApi for any non-2xx response. `message` is the backend's
+ * own message when it sent one (e.g. "A scan is already running" for a 409,
+ * or the reason a date filter was rejected with 400), so callers can show it
+ * as is; `status` lets them special-case codes such as 409.
+ */
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code: string | undefined;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** Thrown by fetchApi when the backend answers 401. */
+export class UnauthorizedError extends ApiRequestError {
+  constructor(message = 'Authentication required', code?: string) {
+    super(message, 401, code);
+    this.name = 'UnauthorizedError';
+  }
+}
+
+type UnauthorizedHandler = () => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+/**
+ * Register what happens when any API call gets a 401 (the store uses this to
+ * send AuthGate back to its login/setup screen). Returns an unregister
+ * function.
+ */
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): () => void {
+  unauthorizedHandler = handler;
+  return () => {
+    if (unauthorizedHandler === handler) unauthorizedHandler = null;
+  };
+}
+
+/** The JSON error body of a failed response, if it has one. */
+async function readErrorBody(response: Response): Promise<Partial<ApiError>> {
+  try {
+    return ((await response.json()) as Partial<ApiError>) || {};
+  } catch {
+    // Response wasn't JSON (e.g., proxy returned HTML error page)
+    return {};
+  }
+}
+
+/** Error message from a failed response, falling back to `fallback`. */
+async function readErrorMessage(response: Response, fallback: string): Promise<string> {
+  return (await readErrorBody(response)).message || fallback;
+}
+
+/** Build "?a=1&b=2" from params, skipping undefined, null and empty values. */
+export function buildQuery(params: object = {}): string {
+  const searchParams = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') {
+      searchParams.append(key, String(value));
+    }
+  }
+  const query = searchParams.toString();
+  return query ? `?${query}` : '';
 }
 
 async function fetchApi<T>(
@@ -346,20 +443,18 @@ async function fetchApi<T>(
   });
 
   if (!response.ok) {
-    if (response.status === 401 && typeof window !== 'undefined') {
-      window.location.reload();
-      throw new Error('Session expired');
+    const body = await readErrorBody(response);
+    if (response.status === 401) {
+      // Covers both an expired session and {error: "setup_required"} when no
+      // admin exists yet: AuthGate re-checks status and shows the right screen.
+      unauthorizedHandler?.();
+      throw new UnauthorizedError(body.message || 'Authentication required', body.error);
     }
-    let errorData: ApiError;
-    try {
-      errorData = await response.json();
-    } catch {
-      errorData = {
-        error: 'request_failed',
-        message: `HTTP ${response.status}: ${response.statusText}`,
-      };
-    }
-    throw new Error(errorData.message || `API Error: ${response.status}`);
+    throw new ApiRequestError(
+      body.message || `HTTP ${response.status}: ${response.statusText}`,
+      response.status,
+      body.error
+    );
   }
 
   // Handle 204 No Content
@@ -386,44 +481,47 @@ export interface EventParams {
 }
 
 export async function getEvents(params: EventParams = {}): Promise<PaginatedResponse<Event>> {
-  const searchParams = new URLSearchParams();
-  Object.entries(params).forEach(([key, value]) => {
-    if (value !== undefined && value !== '' && value !== null) {
-      searchParams.append(key, String(value));
-    }
-  });
-  const query = searchParams.toString();
-  return fetchApi<PaginatedResponse<Event>>(`/events${query ? `?${query}` : ''}`);
+  return fetchApi<PaginatedResponse<Event>>(`/events${buildQuery(params)}`);
 }
 
 export async function getEvent(id: string): Promise<Event> {
-  return fetchApi<Event>(`/events/${id}`);
+  return fetchApi<Event>(`/events/${encodeURIComponent(id)}`);
 }
 
-export async function createEvent(data: Partial<Event>): Promise<Event> {
-  return fetchApi<Event>('/events', {
-    method: 'POST',
-    body: JSON.stringify(data),
-  });
+/** URL of the server-side (formula-safe) CSV export for the given filters. */
+export function getEventsExportUrl(params: Omit<EventParams, 'page' | 'per_page'> = {}): string {
+  return `${getBaseUrl()}/api/events/export${buildQuery(params)}`;
 }
 
 // ---------------------------------------------------------------------------
 // Attackers
 // ---------------------------------------------------------------------------
 
+/** Largest page the backend serves for /api/attackers. */
+export const ATTACKERS_MAX_PER_PAGE = 100;
+
 export async function getAttackers(params: AttackerParams = {}): Promise<PaginatedResponse<Attacker>> {
-  const searchParams = new URLSearchParams();
-  Object.entries(params).forEach(([key, value]) => {
-    if (value !== undefined && value !== '' && value !== null) {
-      searchParams.append(key, String(value));
-    }
-  });
-  const query = searchParams.toString();
-  return fetchApi<PaginatedResponse<Attacker>>(`/attackers${query ? `?${query}` : ''}`);
+  return fetchApi<PaginatedResponse<Attacker>>(`/attackers${buildQuery(params)}`);
+}
+
+/** Every attacker matching the filters, fetched page by page (for exports). */
+export async function getAllAttackers(
+  params: Omit<AttackerParams, 'page' | 'per_page'> = {}
+): Promise<Attacker[]> {
+  const all: Attacker[] = [];
+  let page = 1;
+  let pages = 1;
+  do {
+    const data = await getAttackers({ ...params, page, per_page: ATTACKERS_MAX_PER_PAGE });
+    all.push(...(data.items || []));
+    pages = data.pages || 1;
+    page += 1;
+  } while (page <= pages);
+  return all;
 }
 
 export async function getAttacker(ip: string): Promise<Attacker> {
-  return fetchApi<Attacker>(`/attackers/${ip}`);
+  return fetchApi<Attacker>(`/attackers/${encodeURIComponent(ip)}`);
 }
 
 export async function getAttackerEvents(ip: string, params: EventParams = {}): Promise<PaginatedResponse<Event>> {
@@ -435,14 +533,7 @@ export async function getAttackerEvents(ip: string, params: EventParams = {}): P
 // ---------------------------------------------------------------------------
 
 export async function getCredentials(params: CredentialsParams = {}): Promise<CredentialsData> {
-  const searchParams = new URLSearchParams();
-  Object.entries(params).forEach(([key, value]) => {
-    if (value !== undefined && value !== '' && value !== null) {
-      searchParams.append(key, String(value));
-    }
-  });
-  const query = searchParams.toString();
-  return fetchApi<CredentialsData>(`/credentials${query ? `?${query}` : ''}`);
+  return fetchApi<CredentialsData>(`/credentials${buildQuery(params)}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -457,31 +548,24 @@ export interface SessionParams {
   source_ip?: string;
 }
 
-export async function getSessions(params: SessionParams = {}): Promise<PaginatedResponse<Session>> {
-  const searchParams = new URLSearchParams();
-  Object.entries(params).forEach(([key, value]) => {
-    if (value !== undefined && value !== '' && value !== null) {
-      searchParams.append(key, String(value));
-    }
-  });
-  const query = searchParams.toString();
-  return fetchApi<PaginatedResponse<Session>>(`/sessions${query ? `?${query}` : ''}`);
+export async function getSessions(params: SessionParams = {}): Promise<PaginatedResponse<SessionSummary>> {
+  return fetchApi<PaginatedResponse<SessionSummary>>(`/sessions${buildQuery(params)}`);
 }
 
 export async function getSession(id: string): Promise<Session> {
-  return fetchApi<Session>(`/sessions/${id}`);
-}
-
-export async function getSessionReplay(id: string): Promise<{ commands: Session['commands'] }> {
-  return fetchApi<{ commands: Session['commands'] }>(`/sessions/${id}/replay`);
+  return fetchApi<Session>(`/sessions/${encodeURIComponent(id)}`);
 }
 
 export async function getFeatures(): Promise<{ threatfox: boolean }> {
   return fetchApi<{ threatfox: boolean }>('/features');
 }
 
+/**
+ * Look up a session's IOCs. Rejects with ApiRequestError status 409 if a
+ * lookup for the same session is already in progress.
+ */
 export async function identifyMalware(sessionId: string): Promise<ThreatIntel> {
-  return fetchApi<ThreatIntel>(`/sessions/${sessionId}/identify-malware`, {
+  return fetchApi<ThreatIntel>(`/sessions/${encodeURIComponent(sessionId)}/identify-malware`, {
     method: 'POST',
   });
 }
@@ -534,29 +618,19 @@ export interface NetworkScanParams {
 }
 
 export async function getNetworkScans(params: NetworkScanParams = {}): Promise<PaginatedResponse<NetworkScan>> {
-  const searchParams = new URLSearchParams();
-  Object.entries(params).forEach(([key, value]) => {
-    if (value !== undefined && value !== '' && value !== null) {
-      searchParams.append(key, String(value));
-    }
-  });
-  const query = searchParams.toString();
-  return fetchApi<PaginatedResponse<NetworkScan>>(`/network-scans${query ? `?${query}` : ''}`);
+  return fetchApi<PaginatedResponse<NetworkScan>>(`/network-scans${buildQuery(params)}`);
 }
 
+/**
+ * Start a scan. Rejects with ApiRequestError status 409 while another scan
+ * is running and 400 for an invalid target or port range; the error message
+ * is the backend's and is meant to be shown to the user.
+ */
 export async function createNetworkScan(data: { target_host: string; scan_type?: string }): Promise<NetworkScan> {
   return fetchApi<NetworkScan>('/network-scans', {
     method: 'POST',
     body: JSON.stringify(data),
   });
-}
-
-export async function getNetworkScanChanges(id: string): Promise<{
-  added_ports: number[];
-  removed_ports: number[];
-  unchanged_ports: number[];
-}> {
-  return fetchApi(`/network-scans/${id}/changes`);
 }
 
 // ---------------------------------------------------------------------------
@@ -583,29 +657,33 @@ export async function getSettings(): Promise<SettingsResponse> {
 // Authentication
 // ---------------------------------------------------------------------------
 
+// The auth endpoints use raw fetch rather than fetchApi: their 401s (wrong
+// password, bad setup token) are answers to show in the form, not a sign
+// that the session expired.
+
 export async function getAuthStatus(): Promise<AuthStatus> {
   const url = `${getBaseUrl()}/api/auth/status`;
   const res = await fetch(url, { credentials: 'include' });
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, `HTTP ${res.status}: ${res.statusText}`));
+  }
   return res.json();
 }
 
-export async function authSetup(password: string): Promise<void> {
+/**
+ * First-run setup. `setupToken` is the one-time token the backend prints to
+ * its logs on first start; the backend rejects setup without it.
+ */
+export async function authSetup(password: string, setupToken: string): Promise<void> {
   const url = `${getBaseUrl()}/api/auth/setup`;
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
-    body: JSON.stringify({ password }),
+    body: JSON.stringify({ password, setup_token: setupToken }),
   });
   if (!res.ok) {
-    let message = 'Setup failed';
-    try {
-      const data = await res.json();
-      message = data.message || message;
-    } catch {
-      // Response wasn't JSON (e.g., proxy returned HTML error page)
-    }
-    throw new Error(message);
+    throw new Error(await readErrorMessage(res, 'Setup failed'));
   }
 }
 
@@ -618,23 +696,20 @@ export async function authLogin(password: string): Promise<void> {
     body: JSON.stringify({ password }),
   });
   if (!res.ok) {
-    let message = 'Login failed';
-    try {
-      const data = await res.json();
-      message = data.message || message;
-    } catch {
-      // Response wasn't JSON (e.g., proxy returned HTML error page)
-    }
-    throw new Error(message);
+    throw new Error(await readErrorMessage(res, 'Login failed'));
   }
 }
 
 export async function authLogout(): Promise<void> {
   const url = `${getBaseUrl()}/api/auth/logout`;
-  await fetch(url, {
+  const res = await fetch(url, {
     method: 'POST',
     credentials: 'include',
   });
+  // 401 means the session is already gone, which is what logout wants.
+  if (!res.ok && res.status !== 401) {
+    throw new Error(await readErrorMessage(res, 'Sign out failed'));
+  }
 }
 
 export async function authChangePassword(
@@ -649,14 +724,7 @@ export async function authChangePassword(
     body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
   });
   if (!res.ok) {
-    let message = 'Password change failed';
-    try {
-      const data = await res.json();
-      message = data.message || message;
-    } catch {
-      // Response wasn't JSON (e.g., proxy returned HTML error page)
-    }
-    throw new Error(message);
+    throw new Error(await readErrorMessage(res, 'Password change failed'));
   }
 }
 
@@ -692,14 +760,7 @@ export async function syncDeclaredPorts(): Promise<{ items: DeclaredPort[] }> {
 }
 
 export async function getPerimeterScans(params: { page?: number; per_page?: number } = {}): Promise<PaginatedResponse<PerimeterScan>> {
-  const searchParams = new URLSearchParams();
-  Object.entries(params).forEach(([key, value]) => {
-    if (value !== undefined && value !== null) {
-      searchParams.append(key, String(value));
-    }
-  });
-  const query = searchParams.toString();
-  return fetchApi<PaginatedResponse<PerimeterScan>>(`/perimeter/scans${query ? `?${query}` : ''}`);
+  return fetchApi<PaginatedResponse<PerimeterScan>>(`/perimeter/scans${buildQuery(params)}`);
 }
 
 export async function triggerPerimeterScan(): Promise<PerimeterScan> {
