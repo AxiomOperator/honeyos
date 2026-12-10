@@ -408,7 +408,14 @@ class TestLastActivity:
 
 
 class TestConcurrentRecording:
-    def test_concurrent_commands_are_not_lost(self, app):
+    def test_concurrent_commands_are_not_lost(self, tmp_path):
+        from tests.file_db import file_backed_app
+
+        with file_backed_app(tmp_path) as app:
+            self._run(app)
+
+    @staticmethod
+    def _run(app):
         import threading
 
         recorder = SessionRecorder()

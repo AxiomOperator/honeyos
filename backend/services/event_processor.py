@@ -41,21 +41,20 @@ class EventProcessor:
         -------
         Event | None  The persisted ORM instance, or None if the IP is blocked.
         """
-        # Skip persistence for already-blocked IPs — we have enough evidence.
-        # Still count them in daily stats so volume is tracked.
-        if self.connection_throttler:
-            ip = event_data.get("source_ip", "")
-            protocol = event_data.get("protocol", "")
-            if ip and protocol and self.connection_throttler.is_blocked(ip, protocol):
-                self._increment_daily_stat(protocol, blocked=True)
-                return None
-
         # Honeytoken replay: planted credentials arriving on ANY protocol
         # means this source read the HTTP bait files -- the highest-confidence
-        # signal the system can produce.
+        # signal the system can produce.  Checked before the throttle so an
+        # attacker cannot get themselves blocked first and then use the
+        # planted credentials unseen.
         details = event_data.get("details")
-        if deception.check_event_for_honeytoken(details, event_data.get("raw_payload")):
-            details = details or {}
+        honeytoken = False
+        try:
+            honeytoken = deception.check_event_for_honeytoken(
+                details, event_data.get("raw_payload"))
+        except Exception:
+            logger.exception("Honeytoken check failed")
+        if honeytoken:
+            details = details if isinstance(details, dict) else {}
             details["honeytoken"] = True
             event_data["details"] = details
             event_data["severity"] = "critical"
@@ -63,6 +62,17 @@ class EventProcessor:
                 "HONEYTOKEN: planted credentials used by %s via %s",
                 event_data.get("source_ip"), event_data.get("protocol"),
             )
+
+        # Skip persistence for already-blocked IPs -- we have enough
+        # evidence.  Still count them in daily stats so volume is tracked.
+        # Honeytoken and canary hits are always persisted and alerted on.
+        always_keep = honeytoken or event_data.get("event_type") == "canarytoken_triggered"
+        if self.connection_throttler and not always_keep:
+            ip = event_data.get("source_ip", "")
+            protocol = event_data.get("protocol", "")
+            if ip and protocol and self.connection_throttler.is_blocked(ip, protocol):
+                self._increment_daily_stat(protocol, blocked=True)
+                return None
 
         event = Event(
             id=event_data.get("id") or generate_id(),
@@ -87,6 +97,7 @@ class EventProcessor:
                 if geo:
                     event.geolocation = json.dumps(geo)
             except Exception:
+                db.session.rollback()
                 logger.exception("GeoIP lookup failed for %s", event.source_ip)
 
         # Try to correlate with an existing session
@@ -95,15 +106,20 @@ class EventProcessor:
             if session:
                 event.session_id = session.id
 
-        db.session.add(event)
-
-        # Update honeypot interaction stats
-        honeypot = Honeypot.query.filter_by(protocol=event.protocol).first()
-        if honeypot:
-            honeypot.total_interactions = (honeypot.total_interactions or 0) + 1
-            honeypot.last_activity = event.timestamp
-
         try:
+            db.session.add(event)
+
+            # Update honeypot interaction stats with a single UPDATE so
+            # concurrent handler threads cannot lose increments.
+            db.session.execute(
+                db.update(Honeypot)
+                .where(Honeypot.protocol == event.protocol)
+                .values(
+                    total_interactions=db.func.coalesce(Honeypot.total_interactions, 0) + 1,
+                    last_activity=event.timestamp,
+                )
+                .execution_options(synchronize_session=False)
+            )
             db.session.commit()
         except Exception:
             db.session.rollback()

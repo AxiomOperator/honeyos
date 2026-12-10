@@ -237,6 +237,12 @@ def enforce_retention(retention_days: int,
         {"cutoff": cutoff_str}, batch_size,
     )
 
+    # Keep the GeoIP cache bounded; stale entries are re-fetched on demand.
+    from services.geoip import prune_cache
+    pruned_geo = prune_cache()
+    if pruned_geo:
+        logger.info("Retention: pruned %d stale GeoIP cache entries", pruned_geo)
+
     # Always log, even for a no-op run -- silence must mean "not running",
     # never "ran but had nothing to do".
     logger.info(
