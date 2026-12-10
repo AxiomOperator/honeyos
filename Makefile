@@ -1,4 +1,7 @@
-.PHONY: help setup dev prod stop clean logs status build test
+.PHONY: help setup build dev dev-detached prod stop clean logs status \
+	setup-token test-backend test-frontend test shell db-backup pi-build
+
+DEV_COMPOSE := docker compose -f docker-compose.dev.yml
 
 # Default target
 help: ## Show this help message
@@ -8,9 +11,10 @@ help: ## Show this help message
 	@echo ""
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
 
-setup: ## Initial project setup - copy env file
+setup: ## Initial project setup - create .env with a random SECRET_KEY
 	@if [ ! -f .env ]; then \
-		cp .env.example .env; \
+		key=$$(openssl rand -hex 32 2>/dev/null || od -An -tx1 -N32 /dev/urandom | tr -d ' \n'); \
+		awk -v k="$$key" '/^SECRET_KEY=/ { print "SECRET_KEY=" k; next } { print }' .env.example > .env; \
 		echo "Created .env from .env.example - edit it with your settings"; \
 	else \
 		echo ".env already exists"; \
@@ -20,21 +24,28 @@ build: ## Build the production Docker image
 	docker compose build
 
 dev: setup ## Start development environment
-	docker compose -f docker-compose.dev.yml up --build
+	$(DEV_COMPOSE) up --build
 
 dev-detached: setup ## Start development environment (detached)
-	docker compose -f docker-compose.dev.yml up --build -d
+	$(DEV_COMPOSE) up --build -d
 
 prod: setup ## Start production environment
 	docker compose up --build -d
+	@echo "First start? Get the one-time setup token with: make setup-token"
+
+setup-token: ## Show the one-time setup token from the logs
+	@line=$$(docker compose logs honeyos 2>/dev/null | grep -i 'setup token:' | tail -n 1); \
+	if [ -n "$$line" ]; then echo "$$line"; \
+	else echo "No setup token in the logs (admin already configured, or not started yet)"; fi
 
 stop: ## Stop all services
 	docker compose down
-	docker compose -f docker-compose.dev.yml down
+	$(DEV_COMPOSE) down
 
-clean: ## Stop all services and remove volumes
-	docker compose down -v
-	docker compose -f docker-compose.dev.yml down -v
+clean: ## Stop all services and remove their containers and locally built images (keeps ./data)
+	docker compose down --remove-orphans --rmi local
+	$(DEV_COMPOSE) down --remove-orphans --rmi local
+	@echo "Captured data in ./data was kept; delete it yourself to start over."
 
 logs: ## Tail logs from all services
 	docker compose logs -f
@@ -42,22 +53,25 @@ logs: ## Tail logs from all services
 status: ## Show status of all services
 	docker compose ps
 
-test-backend: ## Run backend tests
+test-backend: ## Run backend tests (needs: pip install -r backend/requirements-dev.txt)
 	cd backend && python -m pytest tests/ -v
 
-test-frontend: ## Run frontend tests
-	cd frontend && npm test
+test-frontend: ## Run frontend tests in the dev frontend container
+	$(DEV_COMPOSE) run --rm --no-deps frontend npm test
 
 test: test-backend test-frontend ## Run all tests
 
 shell: ## Open shell in honeyos container
-	docker compose exec honeyos /bin/bash
+	docker compose exec -u honeyos honeyos /bin/bash
 
-db-backup: ## Backup SQLite database
-	@mkdir -p backups
-	docker compose exec honeyos cp /data/honeyos.db /data/honeyos-backup-$$(date +%Y%m%d_%H%M%S).db
-	@echo "Database backed up"
+db-backup: ## Consistent online backup of the SQLite database into ./data/backups
+	docker compose exec -u honeyos honeyos python3 -c "import os, sqlite3, sys; \
+		os.makedirs('/data/backups', exist_ok=True); \
+		src = sqlite3.connect('/data/honeyos.db'); \
+		dst = sqlite3.connect(sys.argv[1]); src.backup(dst); dst.close(); src.close(); \
+		print('Backed up to', sys.argv[1])" \
+		/data/backups/honeyos-$$(date +%Y%m%d_%H%M%S).db
 
-pi-build: ## Build ARM64 image for Raspberry Pi
+pi-build: ## Build ARM64 Docker image for Raspberry Pi
 	docker buildx build --platform linux/arm64 -t honeyos:pi .
-	@echo "Raspberry Pi image built"
+	@echo "Raspberry Pi (arm64) Docker image built"

@@ -405,16 +405,16 @@
               Dedicated hardware appliance. Flash, plug in, and forget. Appears as a separate device on your network with its own IP.
             </p>
             <div class="terminal leading-relaxed relative group/cmd">
-              <button onclick="copyCommand(this, 'curl -sSL https://honeyos.io/setup-pi.sh | bash')" class="absolute top-2 right-2 p-1.5 rounded-md text-gray-600 hover:text-gray-300 hover:bg-[#2a2a3a] transition-colors opacity-0 group-hover/cmd:opacity-100" title="Copy command">
+              <button onclick="copyCommand(this, 'curl -sSL https://honeyos.io/setup-pi.sh | sudo bash')" class="absolute top-2 right-2 p-1.5 rounded-md text-gray-600 hover:text-gray-300 hover:bg-[#2a2a3a] transition-colors opacity-0 group-hover/cmd:opacity-100" title="Copy command">
                 <svg class="w-4 h-4 copy-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 <svg class="w-4 h-4 check-icon hidden text-green-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
               </button>
               <div class="pr-8">
                 <span class="text-gray-500">$</span>
                 <span class="text-green-400"> curl</span>
-                <span class="text-gray-300"> -sSL https://honeyos.io/setup-pi.sh | bash</span>
+                <span class="text-gray-300"> -sSL https://honeyos.io/setup-pi.sh | sudo bash</span>
               </div>
-              <span class="text-gray-500 block mt-1"># Access at http://honeyos.local:7777</span>
+              <span class="text-gray-500 block mt-1"># Access at https://&lt;pi-ip&gt;:7777 with the printed setup token</span>
             </div>
           </div>
           <!-- Docker -->
@@ -427,16 +427,16 @@
               Run on any Linux host, VM, or NAS. Single compose file with all services included. Works on x86 and ARM.
             </p>
             <div class="terminal leading-relaxed relative group/cmd">
-              <button onclick="copyCommand(this, 'curl -sSL https://honeyos.io/setup-docker.sh | bash')" class="absolute top-2 right-2 p-1.5 rounded-md text-gray-600 hover:text-gray-300 hover:bg-[#2a2a3a] transition-colors opacity-0 group-hover/cmd:opacity-100" title="Copy command">
+              <button onclick="copyCommand(this, 'curl -sSL https://honeyos.io/setup-docker.sh | sudo bash')" class="absolute top-2 right-2 p-1.5 rounded-md text-gray-600 hover:text-gray-300 hover:bg-[#2a2a3a] transition-colors opacity-0 group-hover/cmd:opacity-100" title="Copy command">
                 <svg class="w-4 h-4 copy-icon" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 <svg class="w-4 h-4 check-icon hidden text-green-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
               </button>
               <div class="pr-8">
                 <span class="text-gray-500">$</span>
                 <span class="text-blue-400"> curl</span>
-                <span class="text-gray-300"> -sSL https://honeyos.io/setup-docker.sh | bash</span>
+                <span class="text-gray-300"> -sSL https://honeyos.io/setup-docker.sh | sudo bash</span>
               </div>
-              <span class="text-gray-500 block mt-1"># Access at http://localhost:7777</span>
+              <span class="text-gray-500 block mt-1"># Access at https://localhost:7777 with the printed setup token</span>
             </div>
           </div>
         </div>
