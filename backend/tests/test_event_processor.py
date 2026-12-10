@@ -198,6 +198,30 @@ class TestGetThreatLevel:
             assert "unique_attackers" in result
             assert "recon_ips" in result
 
+    def _incident(self, severity, status="open", hours_ago=0):
+        from datetime import datetime, timedelta, timezone
+        from models import Incident, db
+        from utils.helpers import generate_id
+        seen = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+        db.session.add(Incident(id=generate_id(), source_ip="192.168.1.50", status=status,
+                                severity=severity, first_seen=seen, last_seen=seen))
+        db.session.commit()
+
+    def test_open_critical_incident_raises_level(self, app):
+        with app.app_context():
+            self._incident("critical")
+            result = EventProcessor().get_threat_level()
+            assert result["level"] == "critical"
+            assert result["incident_level"] == "critical"
+
+    def test_acknowledged_or_old_incidents_do_not_raise_level(self, app):
+        with app.app_context():
+            self._incident("critical", status="acknowledged")
+            self._incident("high", hours_ago=30)
+            self._incident("medium")
+            result = EventProcessor().get_threat_level()
+            assert result["level"] == "medium"
+
 
 class TestIncrementDailyStat:
     def test_creates_row_on_first_event(self, app):

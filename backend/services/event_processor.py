@@ -7,7 +7,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from config import Config
-from models import DailyStat, Event, Honeypot, Session, db
+from models import DailyStat, Event, Honeypot, Incident, Session, db
 from services import deception, forwarder, incidents
 from services.geoip import GeoIPService
 from utils.helpers import generate_id, sanitize_input
@@ -331,9 +331,26 @@ class EventProcessor:
         else:
             level = "low"
 
+        # An unacknowledged open incident active in the last 24 hours sets a
+        # floor: one LAN machine walking through the honeypots is the case
+        # that matters most, and it is too little traffic for the score.
+        # Acknowledging the incident removes the floor.
+        order = ["low", "medium", "high", "critical"]
+        open_severities = {
+            row[0] for row in db.session.query(Incident.severity)
+            .filter(Incident.status == "open",
+                    Incident.last_seen >= now - timedelta(hours=24))
+            .distinct()
+        }
+        incident_level = max((s for s in open_severities if s in order),
+                             key=order.index, default="low")
+        if order.index(incident_level) > order.index(level):
+            level = incident_level
+
         return {
             "level": level,
             "score": score,
+            "incident_level": incident_level,
             "recent_events": recent_count,
             "high_severity_events": capped_high_sev,
             "unique_attackers": unique_ips,

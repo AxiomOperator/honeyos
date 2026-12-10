@@ -331,12 +331,14 @@ export default function DashboardPage() {
                 <XAxis
                   type="number"
                   scale="log"
-                  domain={[1, 'auto']}
+                  // Log scale: starting at 1 would draw a count of 1 as a
+                  // zero-length bar, so start just below it.
+                  domain={[0.5, 'auto']}
                   allowDataOverflow
                   tick={{ fill: '#6b7280', fontSize: 11, fontFamily: 'monospace' }}
                   tickLine={false}
                   axisLine={false}
-                  tickFormatter={(v: number) => formatNumber(v)}
+                  tickFormatter={(v: number) => (v >= 1 ? formatNumber(v) : '')}
                 />
                 <YAxis
                   type="category"
