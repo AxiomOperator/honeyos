@@ -14,9 +14,20 @@ import struct
 import threading
 from datetime import datetime, timezone
 
+from services.protocols._common import (
+    Deadline,
+    accept_loop,
+    bind_tcp,
+    recv_exact,
+    safe_process_event,
+)
 from utils.helpers import classify_auth_severity
 
 logger = logging.getLogger(__name__)
+
+# Largest client packet accepted (the protocol allows 16 MiB; nothing a
+# scanner or bot legitimately sends a honeypot comes close to 1 MiB).
+MAX_PACKET_BYTES = 1 << 20
 
 
 def _build_greeting_packet(connection_id: int) -> bytes:
@@ -91,7 +102,7 @@ def _build_ok_packet(seq: int, status_flags: int = _SERVER_STATUS_AUTOCOMMIT) ->
         + struct.pack("<H", status_flags)       # server status flags
         + b"\x00\x00"                           # warnings = 0
     )
-    header = struct.pack("<I", len(payload))[:3] + bytes([seq])
+    header = struct.pack("<I", len(payload))[:3] + bytes([seq & 0xFF])
     return header + payload
 
 
@@ -104,7 +115,7 @@ def _build_error_packet(seq: int, code: int, message: str) -> bytes:
         + b"HY000"
         + message.encode("utf-8")
     )
-    header = struct.pack("<I", len(payload))[:3] + bytes([seq])
+    header = struct.pack("<I", len(payload))[:3] + bytes([seq & 0xFF])
     return header + payload
 
 
@@ -132,7 +143,7 @@ def _lenenc_str(s: str) -> bytes:
 def _build_eof_packet(seq: int, status_flags: int) -> bytes:
     """Build a MySQL EOF packet (0xFE marker)."""
     payload = b"\xfe\x00\x00" + struct.pack("<H", status_flags)
-    header = struct.pack("<I", len(payload))[:3] + bytes([seq])
+    header = struct.pack("<I", len(payload))[:3] + bytes([seq & 0xFF])
     return header + payload
 
 
@@ -145,7 +156,7 @@ def _build_resultset(seq: int, columns: list[str], rows: list[list[str]],
     parts: list[bytes] = []
 
     def _pkt(s: int, payload: bytes) -> bytes:
-        return struct.pack("<I", len(payload))[:3] + bytes([s]) + payload
+        return struct.pack("<I", len(payload))[:3] + bytes([s & 0xFF]) + payload
 
     # Column count
     parts.append(_pkt(seq, _lenenc_int(len(columns))))
@@ -273,25 +284,28 @@ def _describe_query_result(query: str, database: str) -> str:
     return "OK"
 
 
-def _read_packet(sock: socket.socket) -> tuple[int, bytes] | None:
-    """Read one MySQL packet.  Returns (sequence_id, payload) or None."""
-    header = b""
-    while len(header) < 4:
-        chunk = sock.recv(4 - len(header))
-        if not chunk:
-            return None
-        header += chunk
+def _read_packet(sock: socket.socket,
+                 deadline: Deadline | None = None) -> tuple[int, bytes] | None:
+    """Read one MySQL packet.  Returns (sequence_id, payload) or None.
+
+    Returns None on EOF or when the declared length exceeds
+    MAX_PACKET_BYTES -- the length is never used to size a buffer before
+    the data has actually arrived.
+    """
+    deadline = deadline or Deadline()
+    header = recv_exact(sock, 4, deadline)
+    if header is None:
+        return None
 
     length = struct.unpack("<I", header[:3] + b"\x00")[0]
     seq = header[3]
+    if length > MAX_PACKET_BYTES:
+        logger.debug("MySQL packet of %d bytes refused", length)
+        return None
 
-    payload = b""
-    while len(payload) < length:
-        chunk = sock.recv(length - len(payload))
-        if not chunk:
-            return None
-        payload += chunk
-
+    payload = recv_exact(sock, length, deadline) if length else b""
+    if payload is None:
+        return None
     return seq, payload
 
 
@@ -337,46 +351,29 @@ class MySQLHoneypot:
         self._server_socket: socket.socket | None = None
         self._stop_event = threading.Event()
         self._conn_counter = 0
+        self._counter_lock = threading.Lock()
+        self.bound = threading.Event()
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     def run(self) -> None:
-        self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_socket.settimeout(1.0)
-
         try:
-            self._server_socket.bind(("0.0.0.0", self.port))
-            self._server_socket.listen(5)
-            logger.info("MySQL honeypot listening on port %d", self.port)
+            self._server_socket = bind_tcp(self.port)
         except OSError as exc:
             logger.error("MySQL honeypot could not bind port %d: %s", self.port, exc)
             return
+        logger.info("MySQL honeypot listening on port %d", self.port)
+        self.bound.set()
+        accept_loop(self._server_socket, self._stop_event, "mysql",
+                    self.connection_throttler, self._accept_client)
 
-        while not self._stop_event.is_set():
-            try:
-                client, addr = self._server_socket.accept()
-                if self.connection_throttler and (
-                    self.connection_throttler.is_blocked(addr[0], "mysql")
-                    or not self.connection_throttler.track_connect(addr[0], "mysql")
-                ):
-                    client.close()
-                    continue
-                self._conn_counter += 1
-                t = threading.Thread(
-                    target=self._handle_client,
-                    args=(client, addr, self._conn_counter),
-                    daemon=True,
-                )
-                t.start()
-            except socket.timeout:
-                continue
-            except OSError:
-                if not self._stop_event.is_set():
-                    logger.exception("MySQL accept error")
-                break
+    def _accept_client(self, client_sock: socket.socket, addr: tuple) -> None:
+        with self._counter_lock:
+            self._conn_counter = (self._conn_counter + 1) & 0xFFFFFFFF
+            conn_id = self._conn_counter
+        self._handle_client(client_sock, addr, conn_id)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -398,15 +395,16 @@ class MySQLHoneypot:
         ctx = self.app.app_context() if self.app else None
         if ctx:
             ctx.push()
+        deadline = Deadline()
         try:
-            client_sock.settimeout(60)
+            deadline.apply(client_sock)
 
             # Send greeting
             greeting = _build_greeting_packet(conn_id)
             client_sock.sendall(greeting)
 
             # Read auth response
-            result = _read_packet(client_sock)
+            result = _read_packet(client_sock, deadline)
             if result is None:
                 return
             seq, payload = result
@@ -429,7 +427,7 @@ class MySQLHoneypot:
 
             # Log credential attempt
             if self.event_processor:
-                self.event_processor.process_event({
+                safe_process_event(self.event_processor, {
                     "event_type": "authentication",
                     "protocol": "mysql",
                     "source_ip": addr[0],
@@ -452,10 +450,11 @@ class MySQLHoneypot:
 
             # Command phase
             while not self._stop_event.is_set():
-                result = _read_packet(client_sock)
+                result = _read_packet(client_sock, deadline)
                 if result is None:
                     break
                 seq, payload = result
+                deadline.apply(client_sock)
 
                 if not payload:
                     break
@@ -472,7 +471,7 @@ class MySQLHoneypot:
                     cmd_time = datetime.now(timezone.utc)
 
                     if self.event_processor:
-                        self.event_processor.process_event({
+                        safe_process_event(self.event_processor, {
                             "event_type": "query",
                             "protocol": "mysql",
                             "source_ip": addr[0],

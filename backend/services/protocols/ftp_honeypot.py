@@ -11,10 +11,42 @@ import ssl
 import threading
 from datetime import datetime, timezone
 
+from services.protocols._common import (
+    Deadline,
+    LineReader,
+    accept_loop,
+    bind_tcp,
+    local_address,
+    safe_process_event,
+)
 from utils.helpers import classify_auth_severity
 from utils.tls import ensure_self_signed_cert
 
 logger = logging.getLogger(__name__)
+
+# Data connections: per-read/write timeout and absolute transfer deadline.
+DATA_TIMEOUT_SECONDS = 30
+DATA_TRANSFER_SECONDS = 120
+# Largest upload captured.
+MAX_UPLOAD_BYTES = 1048576
+# Lowest port a PORT command may name (vsftpd rejects privileged ports).
+MIN_ACTIVE_PORT = 1024
+
+
+def parse_port_arg(arg: str) -> tuple[str, int] | None:
+    """Parse a PORT argument ``h1,h2,h3,h4,p1,p2``; None if malformed.
+
+    Every field must be 0-255, so the port is always 0-65535 (an
+    out-of-range value used to raise OverflowError in connect()).
+    """
+    try:
+        nums = [int(x.strip()) for x in arg.split(",")]
+    except ValueError:
+        return None
+    if len(nums) != 6 or any(n < 0 or n > 255 for n in nums):
+        return None
+    host = ".".join(str(n) for n in nums[:4])
+    return host, nums[4] * 256 + nums[5]
 
 # ---------------------------------------------------------------------------
 # Fake filesystem tree
@@ -172,44 +204,25 @@ class FTPHoneypot:
         self._stop_event = threading.Event()
         self._tls_context: ssl.SSLContext | None = None
 
+        self.bound = threading.Event()
+
         # Passive-mode data channel settings.
         # pasv_address: IP to advertise in PASV responses.  Inside Docker the
         # socket's local address is the container IP (unreachable from outside),
-        # so set FTP_PASV_ADDRESS or PUBLIC_IP to the host/public IP.
+        # so set FTP_PASV_ADDRESS or PUBLIC_IP to the host/public IP.  With
+        # neither set, the address the client connected to is used -- never an
+        # internet lookup, which announced the deployment and advertised a WAN
+        # address that LAN attackers could not reach.
         self._pasv_address = (
             self.config.get("pasv_address")
             or os.getenv("FTP_PASV_ADDRESS", "")
             or os.getenv("PUBLIC_IP", "")
         )
-        if not self._pasv_address:
-            self._pasv_address = self._detect_public_ip()
         # Fixed port range for PASV data connections.  These must be mapped
         # through Docker (e.g. 40000-40004:40000-40004).  Using ephemeral
         # port 0 doesn't work in Docker because the random port isn't exposed.
         self._pasv_port_min = int(self.config.get("pasv_port_min", 40000))
         self._pasv_port_max = int(self.config.get("pasv_port_max", 40049))
-
-    # ------------------------------------------------------------------
-    # Public IP detection (same pattern as PostgreSQL honeypot)
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _detect_public_ip() -> str:
-        """Query ipify for the real public IP.
-
-        Returns the IP string on success, or empty string on failure so
-        the PASV handler can fall back to the socket's local address.
-        """
-        try:
-            import requests as _req
-            resp = _req.get("https://api.ipify.org?format=json", timeout=5)
-            resp.raise_for_status()
-            ip = resp.json().get("ip")
-            if ip:
-                return ip
-        except Exception:
-            pass
-        return ""
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -226,35 +239,15 @@ class FTPHoneypot:
             logger.warning("FTP: TLS context unavailable, AUTH TLS will be refused: %s", exc)
             self._tls_context = None
 
-        self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_socket.settimeout(1.0)
-
         try:
-            self._server_socket.bind(("0.0.0.0", self.port))
-            self._server_socket.listen(5)
-            logger.info("FTP honeypot listening on port %d", self.port)
+            self._server_socket = bind_tcp(self.port)
         except OSError as exc:
             logger.error("FTP honeypot could not bind port %d: %s", self.port, exc)
             return
-
-        while not self._stop_event.is_set():
-            try:
-                client, addr = self._server_socket.accept()
-                if self.connection_throttler and (
-                    self.connection_throttler.is_blocked(addr[0], "ftp")
-                    or not self.connection_throttler.track_connect(addr[0], "ftp")
-                ):
-                    client.close()
-                    continue
-                t = threading.Thread(target=self._handle_client, args=(client, addr), daemon=True)
-                t.start()
-            except socket.timeout:
-                continue
-            except OSError:
-                if not self._stop_event.is_set():
-                    logger.exception("FTP accept error")
-                break
+        logger.info("FTP honeypot listening on port %d", self.port)
+        self.bound.set()
+        accept_loop(self._server_socket, self._stop_event, "ftp",
+                    self.connection_throttler, self._handle_client)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -291,32 +284,76 @@ class FTPHoneypot:
         return None, 0
 
     @staticmethod
-    def _send_via_data(data_sock: socket.socket, payload: bytes) -> None:
+    def _accept_data(data_sock: socket.socket,
+                     expected_ip: str | None) -> socket.socket:
+        """Accept the data connection on a PASV listener.
+
+        The peer must be the control connection's client: anyone else
+        (port-stealing) is dropped.  The accepted socket gets a timeout --
+        accepted sockets are otherwise blocking, so a silent peer would hang
+        the control thread forever.
+        """
+        deadline = Deadline(DATA_TRANSFER_SECONDS, DATA_TIMEOUT_SECONDS)
+        while True:
+            data_sock.settimeout(deadline.timeout(10))
+            conn, peer = data_sock.accept()
+            if expected_ip is None or peer[0] == expected_ip:
+                conn.settimeout(DATA_TIMEOUT_SECONDS)
+                return conn
+            logger.warning("FTP data connection from %s rejected (expected %s)",
+                           peer[0], expected_ip)
+            conn.close()
+
+    @staticmethod
+    def _send_via_data(data_sock: socket.socket, payload: bytes,
+                       expected_ip: str | None = None) -> None:
         """Accept one connection on *data_sock*, send *payload*, close."""
         try:
-            conn, _ = data_sock.accept()
+            conn = FTPHoneypot._accept_data(data_sock, expected_ip)
             try:
-                conn.sendall(payload)
+                FTPHoneypot._send_bounded(conn, payload)
             finally:
                 conn.close()
         finally:
             data_sock.close()
 
     @staticmethod
-    def _recv_via_data(data_sock: socket.socket, max_bytes: int = 1048576) -> bytes:
+    def _send_bounded(conn: socket.socket, payload: bytes) -> None:
+        """sendall() with an absolute deadline: a peer that never reads
+        cannot keep the transfer open forever."""
+        deadline = Deadline(DATA_TRANSFER_SECONDS, DATA_TIMEOUT_SECONDS)
+        view = memoryview(payload)
+        while view:
+            deadline.apply(conn)
+            sent = conn.send(view[:65536])
+            view = view[sent:]
+
+    @staticmethod
+    def _recv_bounded(conn: socket.socket, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+        """Receive up to *max_bytes* within the transfer deadline."""
+        deadline = Deadline(DATA_TRANSFER_SECONDS, DATA_TIMEOUT_SECONDS)
+        buf = bytearray()
+        try:
+            while len(buf) < max_bytes:
+                deadline.apply(conn)
+                chunk = conn.recv(min(65536, max_bytes - len(buf)))
+                if not chunk:
+                    break
+                buf += chunk
+        except TimeoutError:
+            # Keep what arrived: a stalled upload is still a capture.
+            if not buf:
+                raise
+        return bytes(buf)
+
+    @staticmethod
+    def _recv_via_data(data_sock: socket.socket, max_bytes: int = MAX_UPLOAD_BYTES,
+                       expected_ip: str | None = None) -> bytes:
         """Accept one connection on *data_sock*, recv up to *max_bytes*, close."""
         try:
-            conn, _ = data_sock.accept()
+            conn = FTPHoneypot._accept_data(data_sock, expected_ip)
             try:
-                chunks: list[bytes] = []
-                total = 0
-                while total < max_bytes:
-                    chunk = conn.recv(min(8192, max_bytes - total))
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    total += len(chunk)
-                return b"".join(chunks)
+                return FTPHoneypot._recv_bounded(conn, max_bytes)
             finally:
                 conn.close()
         finally:
@@ -324,14 +361,30 @@ class FTPHoneypot:
 
     @staticmethod
     def _connect_active(host: str, port: int) -> socket.socket | None:
-        """Connect to the client's PORT address for active-mode transfers."""
+        """Connect to the client's PORT address for active-mode transfers.
+
+        Only ever called with an address validated by ``_check_port_target``.
+        """
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(5)
-            s.connect((host, port))
+            s = socket.create_connection((host, port), timeout=5)
+            s.settimeout(DATA_TIMEOUT_SECONDS)
             return s
-        except OSError:
+        except (OSError, OverflowError, ValueError):
             return None
+
+    @staticmethod
+    def _check_port_target(host: str, port: int, client_ip: str) -> str | None:
+        """Why a PORT target is refused, or None if it is acceptable.
+
+        Active mode may only connect back to the client itself on an
+        unprivileged port; anything else is an FTP bounce attempt (a port
+        scan or SSRF launched from the honeypot).
+        """
+        if host != client_ip:
+            return "foreign_host"
+        if not MIN_ACTIVE_PORT <= port <= 65535:
+            return "privileged_port"
+        return None
 
     # ------------------------------------------------------------------
     # Connection handler
@@ -349,8 +402,9 @@ class FTPHoneypot:
         app_ctx = self.app.app_context() if self.app else None
         if app_ctx:
             app_ctx.push()
+        deadline = Deadline()
         try:
-            client_sock.settimeout(120)
+            deadline.apply(client_sock)
             client_sock.sendall(self.BANNER.encode())
 
             # Start session
@@ -359,18 +413,22 @@ class FTPHoneypot:
                 session_id = sess.id
 
             authenticated = False
+            # Commands are framed by CRLF, not by recv() boundaries: a
+            # pipelined "USER a\r\nPASS b\r\n" is two commands.
+            reader = LineReader(client_sock, deadline)
 
             while not self._stop_event.is_set():
                 try:
-                    data = client_sock.recv(1024)
+                    raw = reader.readline()
                 except (socket.timeout, ConnectionResetError, OSError):
                     break
-                if not data:
+                if raw is None:
                     break
 
-                line = data.decode("utf-8", errors="replace").strip()
+                line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
+                deadline.apply(client_sock)
 
                 parts = line.split(" ", 1)
                 cmd = parts[0].upper()
@@ -395,7 +453,7 @@ class FTPHoneypot:
                     logger.info("FTP login  user=%s  pass=%s  from=%s", username, password, addr[0])
 
                     if self.event_processor:
-                        self.event_processor.process_event({
+                        safe_process_event(self.event_processor, {
                             "event_type": "authentication",
                             "protocol": "ftp",
                             "source_ip": addr[0],
@@ -442,6 +500,9 @@ class FTPHoneypot:
                             client_sock = self._tls_context.wrap_socket(
                                 client_sock, server_side=True,
                             )
+                            # Plaintext pipelined after AUTH must not be
+                            # read as if it arrived over TLS.
+                            reader = LineReader(client_sock, deadline)
                             logger.debug("FTP control connection upgraded to TLS for %s", addr[0])
                         except (ssl.SSLError, OSError) as exc:
                             logger.debug("FTP TLS handshake failed for %s: %s", addr[0], exc)
@@ -527,7 +588,7 @@ class FTPHoneypot:
                     else:
                         # Use configured address (for Docker) or the socket's
                         # local address (for bare-metal / dev).
-                        pasv_ip = self._pasv_address or client_sock.getsockname()[0]
+                        pasv_ip = local_address(client_sock, self._pasv_address)
                         ip_parts = pasv_ip.replace(".", ",")
                         p1, p2 = pasv_port >> 8, pasv_port & 0xFF
                         reply = f"227 Entering Passive Mode ({ip_parts},{p1},{p2})"
@@ -543,16 +604,39 @@ class FTPHoneypot:
                         except OSError:
                             pass
                         pasv_sock = None
-                    try:
-                        nums = [int(x) for x in arg.split(",")]
-                        host = f"{nums[0]}.{nums[1]}.{nums[2]}.{nums[3]}"
-                        port_num = nums[4] * 256 + nums[5]
-                        active_addr = (host, port_num)
-                        reply = "200 PORT command successful"
-                        client_sock.sendall(b"200 PORT command successful\r\n")
-                    except (ValueError, IndexError):
+                    active_addr = None
+                    target = parse_port_arg(arg)
+                    refusal = (self._check_port_target(target[0], target[1], addr[0])
+                               if target else None)
+                    if target is None:
                         reply = "501 Syntax error in PORT"
                         client_sock.sendall(b"501 Syntax error in PORT\r\n")
+                    elif refusal:
+                        # vsftpd's reply to a bounce attempt.
+                        reply = "500 Illegal PORT command."
+                        client_sock.sendall(b"500 Illegal PORT command.\r\n")
+                        logger.warning("FTP bounce attempt from %s: PORT %s:%d (%s)",
+                                       addr[0], target[0], target[1], refusal)
+                        safe_process_event(self.event_processor, {
+                            "event_type": "ftp_bounce_attempt",
+                            "protocol": "ftp",
+                            "source_ip": addr[0],
+                            "source_port": addr[1],
+                            "destination_port": self.port,
+                            "severity": "high",
+                            "session_id": session_id,
+                            "details": {
+                                "command": line[:256],
+                                "target_host": target[0],
+                                "target_port": target[1],
+                                "reason": refusal,
+                            },
+                        })
+                    else:
+                        active_addr = target
+                        reply = "200 PORT command successful. Consider using PASV."
+                        client_sock.sendall(
+                            b"200 PORT command successful. Consider using PASV.\r\n")
 
                 elif cmd == "EPSV":
                     if pasv_sock:
@@ -583,7 +667,7 @@ class FTPHoneypot:
                     if pasv_sock:
                         client_sock.sendall(b"150 Opening data connection\r\n")
                         try:
-                            self._send_via_data(pasv_sock, listing)
+                            self._send_via_data(pasv_sock, listing, expected_ip=addr[0])
                             sent = True
                         except OSError:
                             pass
@@ -593,10 +677,12 @@ class FTPHoneypot:
                         conn = self._connect_active(*active_addr)
                         if conn:
                             try:
-                                conn.sendall(listing)
+                                self._send_bounded(conn, listing)
+                                sent = True
+                            except OSError:
+                                pass
                             finally:
                                 conn.close()
-                            sent = True
                         active_addr = None
 
                     if sent:
@@ -607,7 +693,7 @@ class FTPHoneypot:
                         client_sock.sendall(b"425 Can't open data connection\r\n")
 
                     if self.event_processor:
-                        self.event_processor.process_event({
+                        safe_process_event(self.event_processor, {
                             "event_type": "directory_listing",
                             "protocol": "ftp",
                             "source_ip": addr[0],
@@ -630,7 +716,7 @@ class FTPHoneypot:
                         if pasv_sock:
                             client_sock.sendall(b"150 Opening data connection\r\n")
                             try:
-                                self._send_via_data(pasv_sock, content)
+                                self._send_via_data(pasv_sock, content, expected_ip=addr[0])
                                 sent = True
                             except OSError:
                                 pass
@@ -640,10 +726,12 @@ class FTPHoneypot:
                             conn = self._connect_active(*active_addr)
                             if conn:
                                 try:
-                                    conn.sendall(content)
+                                    self._send_bounded(conn, content)
+                                    sent = True
+                                except OSError:
+                                    pass
                                 finally:
                                     conn.close()
-                                sent = True
                             active_addr = None
 
                         if sent:
@@ -660,7 +748,7 @@ class FTPHoneypot:
                         severity = "medium"
 
                     if self.event_processor:
-                        self.event_processor.process_event({
+                        safe_process_event(self.event_processor, {
                             "event_type": "file_operation",
                             "protocol": "ftp",
                             "source_ip": addr[0],
@@ -683,7 +771,7 @@ class FTPHoneypot:
                     if pasv_sock:
                         client_sock.sendall(b"150 Opening data connection\r\n")
                         try:
-                            uploaded = self._recv_via_data(pasv_sock)
+                            uploaded = self._recv_via_data(pasv_sock, expected_ip=addr[0])
                             sent = True
                         except OSError:
                             pass
@@ -693,17 +781,10 @@ class FTPHoneypot:
                         conn = self._connect_active(*active_addr)
                         if conn:
                             try:
-                                chunks: list[bytes] = []
-                                total = 0
-                                max_bytes = 1048576
-                                while total < max_bytes:
-                                    chunk = conn.recv(min(8192, max_bytes - total))
-                                    if not chunk:
-                                        break
-                                    chunks.append(chunk)
-                                    total += len(chunk)
-                                uploaded = b"".join(chunks)
+                                uploaded = self._recv_bounded(conn)
                                 sent = True
+                            except OSError:
+                                pass
                             finally:
                                 conn.close()
                         active_addr = None
@@ -732,7 +813,7 @@ class FTPHoneypot:
 
                     upload_preview = uploaded[:4096].hex() if uploaded else ""
                     if self.event_processor:
-                        self.event_processor.process_event({
+                        safe_process_event(self.event_processor, {
                             "event_type": "file_operation",
                             "protocol": "ftp",
                             "source_ip": addr[0],
@@ -759,7 +840,7 @@ class FTPHoneypot:
                     severity = "high" if cmd == "DELE" else "medium"
 
                     if self.event_processor:
-                        self.event_processor.process_event({
+                        safe_process_event(self.event_processor, {
                             "event_type": "file_operation",
                             "protocol": "ftp",
                             "source_ip": addr[0],

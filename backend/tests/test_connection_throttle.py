@@ -11,7 +11,7 @@ class TestRecordEvent:
         throttler = ConnectionThrottler()
         for _ in range(3):
             throttler.record_event("10.0.0.1", "ssh")
-        assert throttler._counts.get(("10.0.0.1", "ssh")) == 3
+        assert throttler.get_event_count("10.0.0.1", "ssh") == 3
 
     @patch("services.connection_throttle.Config")
     def test_triggers_block_at_threshold(self, mock_config):
@@ -188,3 +188,63 @@ class TestGetActiveConnections:
         throttler._active["10.0.0.2"] = 2
         result = throttler.get_active_connections()
         assert result == {"10.0.0.1": 5, "10.0.0.2": 2}
+
+
+class TestEventWindow:
+    @patch("services.connection_throttle.Config")
+    def test_count_resets_after_window(self, mock_config):
+        mock_config.THROTTLE_EVENT_THRESHOLD = 3
+        mock_config.THROTTLE_BLOCK_SECONDS = 60
+        mock_config.MAX_TOTAL_CONNECTIONS = 200
+        throttler = ConnectionThrottler()
+        throttler.record_event("10.0.0.1", "ssh")
+        throttler.record_event("10.0.0.1", "ssh")
+        # Age the window: a slow scanner must not accumulate into a block.
+        throttler._counts[("10.0.0.1", "ssh")][0] -= 61
+        throttler.record_event("10.0.0.1", "ssh")
+        assert throttler.is_blocked("10.0.0.1", "ssh") is False
+        assert throttler.get_event_count("10.0.0.1", "ssh") == 1
+
+    @patch("services.connection_throttle.Config")
+    def test_idle_counters_are_evicted(self, mock_config):
+        mock_config.THROTTLE_EVENT_THRESHOLD = 100
+        mock_config.THROTTLE_BLOCK_SECONDS = 60
+        mock_config.MAX_TOTAL_CONNECTIONS = 200
+        throttler = ConnectionThrottler()
+        for i in range(50):
+            throttler.record_event(f"10.0.1.{i}", "dns")
+        for entry in throttler._counts.values():
+            entry[0] -= 120
+        throttler._last_evict -= 120
+        throttler.record_event("10.0.2.1", "dns")
+        assert list(throttler._counts) == [("10.0.2.1", "dns")]
+
+
+class TestGlobalCapCallback:
+    @patch("services.connection_throttle.Config")
+    def test_callback_fires_once_per_interval(self, mock_config):
+        mock_config.MAX_CONNECTIONS_PER_IP = 100
+        mock_config.THROTTLE_BLOCK_SECONDS = 60
+        mock_config.MAX_TOTAL_CONNECTIONS = 1
+        throttler = ConnectionThrottler()
+        calls = []
+        throttler.on_global_cap = lambda ip, proto, limit: calls.append((ip, proto, limit))
+
+        assert throttler.track_connect("10.0.0.1", "ssh") is True
+        assert throttler.track_connect("10.0.0.2", "ftp") is False
+        assert throttler.track_connect("10.0.0.3", "ftp") is False
+        assert calls == [("10.0.0.2", "ftp", 1)]
+        assert throttler.global_cap_refusals == 2
+
+    @patch("services.connection_throttle.Config")
+    def test_callback_errors_are_contained(self, mock_config):
+        mock_config.MAX_CONNECTIONS_PER_IP = 100
+        mock_config.THROTTLE_BLOCK_SECONDS = 60
+        mock_config.MAX_TOTAL_CONNECTIONS = 0
+        throttler = ConnectionThrottler()
+
+        def boom(*_):
+            raise RuntimeError("db down")
+
+        throttler.on_global_cap = boom
+        assert throttler.track_connect("10.0.0.1", "ssh") is False

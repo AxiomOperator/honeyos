@@ -3,20 +3,64 @@ SSHHoneypot -- Paramiko-based SSH honeypot that records credentials,
 commands, and keystrokes.
 """
 
-import json
 import logging
+import os
 import socket
 import threading
 from datetime import datetime, timezone
 
 import paramiko
 
+from services.protocols._common import (
+    MAX_LINE_BYTES,
+    Deadline,
+    accept_loop,
+    bind_tcp,
+    safe_process_event,
+    watchdog,
+)
 from utils.helpers import classify_auth_severity
 
 logger = logging.getLogger(__name__)
 
-# Generate a persistent host key once at module load.
-_HOST_KEY = paramiko.RSAKey.generate(2048)
+# How long a client may take, after the channel opens, to ask for a shell
+# or an exec command.
+CHANNEL_REQUEST_TIMEOUT = 10
+
+_HOST_KEY: paramiko.RSAKey | None = None
+_HOST_KEY_LOCK = threading.Lock()
+
+
+def _host_key_path() -> str:
+    return os.path.join(os.environ.get("HONEYOS_DATA_DIR", "/data"), "ssh_host_rsa_key")
+
+
+def get_host_key() -> paramiko.RSAKey:
+    """The server's RSA host key, persisted across restarts.
+
+    A key regenerated on every start is a honeypot tell (the fingerprint
+    changes each time the container restarts), so it is stored in the data
+    directory.  Falls back to an in-memory key if that is not writable.
+    """
+    global _HOST_KEY
+    with _HOST_KEY_LOCK:
+        if _HOST_KEY is not None:
+            return _HOST_KEY
+        path = _host_key_path()
+        try:
+            _HOST_KEY = paramiko.RSAKey(filename=path)
+            return _HOST_KEY
+        except (OSError, paramiko.SSHException):
+            pass
+        key = paramiko.RSAKey.generate(2048)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            key.write_private_key_file(path)
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            logger.warning("SSH host key not persisted (%s); it will change on restart", exc)
+        _HOST_KEY = key
+        return key
 
 
 class _ServerInterface(paramiko.ServerInterface):
@@ -31,6 +75,9 @@ class _ServerInterface(paramiko.ServerInterface):
         self.port = port
         self.username = ""
         self.password = ""
+        # Set when the client asks for a shell or an exec command.
+        self.request_event = threading.Event()
+        self.exec_command: str | None = None
 
     # -- auth callbacks ---------------------------------------------------
 
@@ -41,7 +88,7 @@ class _ServerInterface(paramiko.ServerInterface):
 
         if self.event_processor and self.app:
             with self.app.app_context():
-                self.event_processor.process_event({
+                safe_process_event(self.event_processor, {
                     "event_type": "authentication",
                     "protocol": "ssh",
                     "source_ip": self.client_addr[0],
@@ -59,6 +106,16 @@ class _ServerInterface(paramiko.ServerInterface):
         return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
     def check_channel_shell_request(self, channel):
+        self.request_event.set()
+        return True
+
+    def check_channel_exec_request(self, channel, command):
+        """``ssh host 'cmd'`` -- the most common bot pattern.  Accept it so
+        the command is recorded and answered instead of refused."""
+        if isinstance(command, bytes):
+            command = command.decode("utf-8", errors="replace")
+        self.exec_command = command[:MAX_LINE_BYTES]
+        self.request_event.set()
         return True
 
     def check_channel_pty_request(self, channel, term, width, height,
@@ -123,6 +180,7 @@ class SSHHoneypot:
         self.connection_throttler = connection_throttler
         self._server_socket: socket.socket | None = None
         self._stop_event = threading.Event()
+        self.bound = threading.Event()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -130,35 +188,16 @@ class SSHHoneypot:
 
     def run(self) -> None:
         """Bind and accept connections until stopped."""
-        self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_socket.settimeout(1.0)
-
+        get_host_key()  # generate/load before accepting clients
         try:
-            self._server_socket.bind(("0.0.0.0", self.port))
-            self._server_socket.listen(5)
-            logger.info("SSH honeypot listening on port %d", self.port)
+            self._server_socket = bind_tcp(self.port)
         except OSError as exc:
             logger.error("SSH honeypot could not bind port %d: %s", self.port, exc)
             return
-
-        while not self._stop_event.is_set():
-            try:
-                client, addr = self._server_socket.accept()
-                if self.connection_throttler and (
-                    self.connection_throttler.is_blocked(addr[0], "ssh")
-                    or not self.connection_throttler.track_connect(addr[0], "ssh")
-                ):
-                    client.close()
-                    continue
-                t = threading.Thread(target=self._handle_client, args=(client, addr), daemon=True)
-                t.start()
-            except socket.timeout:
-                continue
-            except OSError:
-                if not self._stop_event.is_set():
-                    logger.exception("SSH accept error")
-                break
+        logger.info("SSH honeypot listening on port %d", self.port)
+        self.bound.set()
+        accept_loop(self._server_socket, self._stop_event, "ssh",
+                    self.connection_throttler, self._handle_client)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -176,13 +215,17 @@ class SSHHoneypot:
         from models import db as _db
         transport = None
         session_id = None
+        deadline = Deadline()
+        # Paramiko reads the socket in its own thread, so the absolute
+        # deadline is enforced by shutting the socket down when it passes.
+        token = watchdog.register(client_sock, deadline.seconds)
         ctx = self.app.app_context() if self.app else None
         if ctx:
             ctx.push()
         try:
             transport = paramiko.Transport(client_sock)
             transport.local_version = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6"
-            transport.add_server_key(_HOST_KEY)
+            transport.add_server_key(get_host_key())
             server = _ServerInterface(
                 self.event_processor, self.session_recorder, addr, self.app, self.port
             )
@@ -192,10 +235,17 @@ class SSHHoneypot:
             if channel is None:
                 return
 
+            if not server.request_event.wait(CHANNEL_REQUEST_TIMEOUT):
+                return
+
             # Start a session record
             if self.session_recorder:
                 sess = self.session_recorder.start_session(addr[0], "ssh")
                 session_id = sess.id
+
+            if server.exec_command is not None:
+                self._run_exec(channel, server.exec_command, addr, session_id)
+                return
 
             # Send banner
             channel.send(f"Welcome to {self.FAKE_BANNER}\r\n")
@@ -203,11 +253,12 @@ class SSHHoneypot:
             channel.send(prompt)
 
             command_buffer = ""
-            while transport.is_active():
+            while transport.is_active() and not channel.closed:
+                channel.settimeout(deadline.timeout())
                 try:
                     data = channel.recv(1024)
                 except socket.timeout:
-                    continue
+                    break  # idle timeout or session deadline
                 if not data:
                     break
 
@@ -226,6 +277,8 @@ class SSHHoneypot:
                         if cmd:
                             self._execute_fake_command(channel, cmd, addr, session_id)
                         command_buffer = ""
+                        if channel.closed:
+                            break
                         channel.send(prompt)
                     elif char == "\x7f" or char == "\x08":  # backspace
                         if command_buffer:
@@ -237,7 +290,7 @@ class SSHHoneypot:
                         channel.send(prompt)
                     elif char == "\x04":  # Ctrl-D / EOF
                         break
-                    else:
+                    elif len(command_buffer) < MAX_LINE_BYTES:
                         command_buffer += char
                         channel.send(char)
 
@@ -246,36 +299,54 @@ class SSHHoneypot:
         except Exception:
             logger.exception("SSH handler error for %s", addr)
         finally:
+            watchdog.cancel(token)
             if self.connection_throttler:
                 self.connection_throttler.track_disconnect(addr[0])
             if session_id and self.session_recorder:
-                self.session_recorder.end_session(session_id)
+                try:
+                    self.session_recorder.end_session(session_id)
+                except Exception:
+                    logger.exception("Failed to end SSH session %s", session_id)
             if transport:
                 try:
                     transport.close()
                 except Exception:
                     pass
+            try:
+                client_sock.close()
+            except OSError:
+                pass
             if ctx:
                 _db.session.remove()
                 ctx.pop()
 
-    def _execute_fake_command(self, channel, command: str, addr: tuple, session_id: str | None) -> None:
+    def _run_exec(self, channel, command: str, addr: tuple,
+                  session_id: str | None) -> None:
+        """Answer an exec request (``ssh host 'cmd'``) and close the channel."""
+        self._execute_fake_command(channel, command, addr, session_id, pty=False)
+        if not channel.closed:
+            try:
+                channel.send_exit_status(0)
+            finally:
+                channel.close()
+
+    def _execute_fake_command(self, channel, command: str, addr: tuple,
+                              session_id: str | None, pty: bool = True) -> None:
         """Process a command and send a fake response."""
         logger.info("SSH command from %s: %s", addr[0], command)
         cmd_time = datetime.now(timezone.utc)
 
         # Log as event
-        if self.event_processor:
-            self.event_processor.process_event({
-                "event_type": "command",
-                "protocol": "ssh",
-                "source_ip": addr[0],
-                "source_port": addr[1],
-                "destination_port": self.port,
-                "severity": "medium",
-                "session_id": session_id,
-                "details": {"command": command},
-            })
+        safe_process_event(self.event_processor, {
+            "event_type": "command",
+            "protocol": "ssh",
+            "source_ip": addr[0],
+            "source_port": addr[1],
+            "destination_port": self.port,
+            "severity": "medium",
+            "session_id": session_id,
+            "details": {"command": command} if pty else {"command": command, "exec": True},
+        })
 
         if command in ("exit", "quit", "logout"):
             channel.send("logout\r\n")
@@ -295,7 +366,7 @@ class SSHHoneypot:
             else:
                 response = f"bash: {command}: command not found\n"
 
-        channel.send(response.replace("\n", "\r\n"))
+        channel.send(response.replace("\n", "\r\n") if pty else response)
 
         # Record command with server response
         if self.session_recorder and session_id:
