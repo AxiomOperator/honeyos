@@ -14,6 +14,7 @@ import struct
 import threading
 from datetime import datetime, timezone
 
+from services import persona as personas
 from services.protocols._common import (
     Deadline,
     accept_loop,
@@ -169,6 +170,7 @@ _RE_COPY_SUBQUERY = re.compile(r"^COPY\s*\(", re.IGNORECASE)
 
 def _query_response(query: str, *, server_addr: str = "127.0.0.1",
                     version: str = "14.5", username: str = "postgres",
+                    platform: str = "x86_64-pc-linux-gnu, compiled by gcc (GCC) 12.2.0, 64-bit",
                     database: str = "postgres") -> tuple[bytes, str]:
     """Build the wire response and human-readable reply text for *query*.
 
@@ -200,8 +202,7 @@ def _query_response(query: str, *, server_addr: str = "127.0.0.1",
 
     # version()
     if _RE_VERSION_FUNC.search(query):
-        full = (f"PostgreSQL {version} on x86_64-pc-linux-gnu, "
-                "compiled by gcc (GCC) 12.2.0, 64-bit")
+        full = f"PostgreSQL {version} on {platform}"
         return _make_row_result([("version", full)]), f"PostgreSQL {version}"
 
     # current_user
@@ -307,6 +308,8 @@ class PostgreSQLHoneypot:
         self._conn_counter = 0
         self._counter_lock = threading.Lock()
         self.bound = threading.Event()
+        # Version and build platform of the configured device persona.
+        self.persona = personas.for_protocol("postgresql", self.config)
         # inet_server_addr() must report the address the client connected
         # to.  PUBLIC_IP overrides it (NAT); there is no internet lookup,
         # which both announced the deployment and returned a WAN address
@@ -422,7 +425,7 @@ class PostgreSQLHoneypot:
             client_sock.sendall(_make_msg(AUTH_REQUEST, struct.pack("!I", AUTH_OK)))
 
             # Send parameter status messages (mimics a real server)
-            version = self.config.get("version_string", "14.5")
+            version = self.persona.get("version") or "14.5"
             status_params = [
                 ("server_version", version),
                 ("server_encoding", "UTF8"),
@@ -479,6 +482,8 @@ class PostgreSQLHoneypot:
                         query,
                         server_addr=server_addr,
                         version=version,
+                        platform=self.persona.get("platform")
+                        or "x86_64-pc-linux-gnu, compiled by gcc (GCC) 12.2.0, 64-bit",
                         username=username,
                         database=database,
                     )

@@ -705,11 +705,11 @@ class TestBuildScSecurityNone:
         assert level == 0   # ENCRYPTION_LEVEL_NONE
 
     def test_no_server_random_or_cert(self):
+        # With method and level both NONE, serverRandomLen, serverCertLen
+        # and what follows MUST NOT be present (MS-RDPBCGR 2.2.1.4.3).
         block = _build_sc_security_none()
-        random_len = struct.unpack_from("<I", block, 12)[0]
-        cert_len = struct.unpack_from("<I", block, 16)[0]
-        assert random_len == 0
-        assert cert_len == 0
+        assert len(block) == 12
+        assert struct.unpack_from("<HH", block) == (0x0C02, 12)
 
 
 class TestMCSConnectResponseTLS:

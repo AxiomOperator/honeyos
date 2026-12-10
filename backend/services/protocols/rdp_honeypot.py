@@ -16,6 +16,8 @@ import socket
 import ssl
 import struct
 import threading
+import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 
 from cryptography.hazmat.primitives.asymmetric.rsa import (
@@ -26,6 +28,8 @@ from cryptography.hazmat.primitives.asymmetric.rsa import (
     rsa_crt_iqmp,
 )
 
+from services import persona as personas
+from services.protocols import credssp, ntlm
 from services.protocols._common import (
     Deadline,
     accept_loop,
@@ -53,6 +57,48 @@ _RDP_NEG_RSP = 0x02
 _PROTOCOL_RDP = 0x00000000
 _PROTOCOL_SSL = 0x00000001
 _PROTOCOL_HYBRID = 0x00000002  # CredSSP (NLA)
+_PROTOCOL_HYBRID_EX = 0x00000008  # CredSSP + Early User Authorization Result
+NLA_MODES = ("fallback", "prefer", "off")
+# A CredSSP exchange is NEGOTIATE -> CHALLENGE -> AUTHENTICATE; allow one
+# extra round for a client whose optimistic first token is not NTLM.
+CREDSSP_MAX_ROUNDS = 3
+# "fallback" mode: sources whose client offered CredSSP, was given TLS and
+# abandoned the TLS handshake (it requires NLA) get CredSSP next time.
+NLA_MEMORY_SECONDS = 3600
+NLA_MEMORY_MAX = 4096
+
+
+class _NLARequired:
+    """Bounded, expiring set of source IPs whose clients insist on NLA."""
+
+    def __init__(self, ttl: float = NLA_MEMORY_SECONDS, size: int = NLA_MEMORY_MAX):
+        self.ttl, self.size = ttl, size
+        self._seen: OrderedDict[str, float] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def add(self, ip: str) -> None:
+        with self._lock:
+            self._seen[ip] = time.monotonic()
+            self._seen.move_to_end(ip)
+            while len(self._seen) > self.size:
+                self._seen.popitem(last=False)
+
+    def __contains__(self, ip: str) -> bool:
+        with self._lock:
+            t = self._seen.get(ip)
+            if t is None:
+                return False
+            if time.monotonic() - t > self.ttl:
+                del self._seen[ip]
+                return False
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._seen.clear()
+
+
+nla_required = _NLARequired()
 
 # Cookie prefix in X.224 CR
 _COOKIE_PREFIX = b"Cookie: mstshash="
@@ -66,9 +112,11 @@ _MCS_ATTACH_USER_CONFIRM = 0x2E  # PER choice
 _MCS_CHANNEL_JOIN_REQUEST = 0x38  # PER choice
 _MCS_CHANNEL_JOIN_CONFIRM = 0x3E  # PER choice
 
-# Channel IDs
+# Channel IDs: the I/O channel, then one per requested static virtual
+# channel (1004...), then the user channel.
 _IO_CHANNEL = 1003
 _USER_CHANNEL_BASE = 1007
+_MAX_CHANNELS = 31  # CHANNEL_MAX_COUNT
 
 # Client Info flags
 _INFO_UNICODE = 0x0010
@@ -250,11 +298,8 @@ def _rsa_decrypt_client_random(blob: bytes, rsa_key) -> bytes | None:
 
 def _build_proprietary_cert(rsa_key) -> bytes:
     """Build a PROPRIETARYSERVERCERTIFICATE (MS-RDPBCGR 2.2.1.4.3.1.1)
-    carrying the RSA public key.
-
-    The signature is zero-filled: a valid one needs the Terminal Services
-    signing key (MS-RDPBCGR 5.3.3.1.1), which is not embedded here, so
-    clients that verify the signature will drop the connection.
+    carrying the RSA public key, signed with the published Terminal
+    Services signing key (5.3.3.1.2) so clients that verify it accept it.
     """
     pub = rsa_key.public_key().public_numbers()
     keylen = _RSA_MODULUS_BYTES + 8
@@ -265,12 +310,48 @@ def _build_proprietary_cert(rsa_key) -> bytes:
                           _RSA_MODULUS_BYTES - 1, pub.e)
     rsa_pub += pub.n.to_bytes(_RSA_MODULUS_BYTES, "little") + b"\x00" * 8
 
-    sig_blob = b"\x00" * (_RSA_MODULUS_BYTES + 8)
-
     cert = struct.pack("<III", 0x00000001, 0x00000001, 0x00000001)  # version, sig alg, key alg
     cert += struct.pack("<HH", _BB_RSA_KEY_BLOB, len(rsa_pub)) + rsa_pub
+    sig_blob = sign_proprietary_cert(cert)
     cert += struct.pack("<HH", _BB_RSA_SIGNATURE_BLOB, len(sig_blob)) + sig_blob
     return cert
+
+
+def sign_proprietary_cert(first_six_fields: bytes) -> bytes:
+    """Signature blob for a Proprietary Certificate (MS-RDPBCGR 5.3.3.1.2).
+
+    MD5 over the first six fields (dwVersion .. PublicKeyBlob) is copied
+    into a 63-byte array (0xff-filled, 0x00 at offset 16, 0x01 last), which
+    is signed as a little-endian integer with the Terminal Services private
+    key.  The 64-byte little-endian signature is followed by 8 zero bytes of
+    padding, as in certificates Windows servers send.
+    """
+    from services.protocols import ts_signing_key as tsk
+
+    block = bytearray(b"\xff" * 63)
+    block[16] = 0x00
+    block[62] = 0x01
+    block[:16] = hashlib.md5(first_six_fields).digest()
+    signature = pow(int.from_bytes(block, "little"), tsk.D, tsk.N)
+    return signature.to_bytes(64, "little") + b"\x00" * 8
+
+
+def verify_proprietary_cert(cert: bytes) -> bool:
+    """Check a Proprietary Certificate's signature (MS-RDPBCGR 5.3.3.1.3)."""
+    from services.protocols import ts_signing_key as tsk
+
+    try:
+        blob_len = struct.unpack_from("<H", cert, 14)[0]
+        end = 16 + blob_len
+        sig_type, sig_len = struct.unpack_from("<HH", cert, end)
+    except struct.error:
+        return False
+    sig = cert[end + 4:end + 4 + sig_len]
+    if sig_type != _BB_RSA_SIGNATURE_BLOB or len(sig) < 64:
+        return False
+    block = pow(int.from_bytes(sig[:64], "little"), tsk.E, tsk.N).to_bytes(64, "little")
+    expected = hashlib.md5(cert[:end]).digest()
+    return block[:16] == expected and block[16] == 0x00 and block[62] == 0x01
 
 
 def _build_sc_security(server_random: bytes, rsa_key) -> bytes:
@@ -301,12 +382,11 @@ def _build_sc_security_none() -> bytes:
     """SC_SECURITY block with no encryption (for TLS path).
 
     When TLS wraps the connection, the RDP-level encryption is disabled:
-    ENCRYPTION_METHOD_NONE (0) and ENCRYPTION_LEVEL_NONE (0), with zero-
-    length server random and certificate.
+    ENCRYPTION_METHOD_NONE (0) and ENCRYPTION_LEVEL_NONE (0).  With both
+    zero, serverRandomLen/serverCertLen and what follows MUST NOT be present
+    (MS-RDPBCGR 2.2.1.4.3).
     """
     data = struct.pack("<II", 0x00000000, 0x00000000)  # method=NONE, level=NONE
-    data += struct.pack("<I", 0)  # serverRandomLen
-    data += struct.pack("<I", 0)  # serverCertLen
     header = struct.pack("<HH", 0x0C02, len(data) + 4)
     return header + data
 
@@ -333,30 +413,58 @@ def _ber_write_length(length: int) -> bytes:
         return struct.pack(">BH", 0x82, length)
 
 
+def _per_write_length(length: int) -> bytes:
+    """PER (ALIGNED) length determinant, up to 0x3FFF."""
+    if length < 0x80:
+        return bytes([length])
+    return struct.pack(">H", length | 0x8000)
+
+
 def _build_gcc_conference_response(sc_core: bytes, sc_security: bytes,
                                     sc_net: bytes) -> bytes:
-    """PER-encoded GCC Conference Create Response wrapping server data."""
+    """PER-encoded T.124 ConnectData carrying a ConferenceCreateResponse
+    with the server data blocks (MS-RDPBCGR 2.2.1.4 and the 4.1.4 example:
+    ``00 05 00 14 7c 00 01 <len> 14 76 0a 01 01 00 01 c0 00 4d 63 44 6e
+    <len> <server data blocks>``)."""
     user_data = sc_core + sc_security + sc_net
+    ccr = (
+        b"\x14"            # ConnectGCCPDU choice: conferenceCreateResponse
+        b"\x76\x0a"        # nodeID: 0x79F3 - 1001 (UserID)
+        b"\x01\x01"        # tag: INTEGER 1
+        b"\x00"            # result: success (ENUMERATED)
+        b"\x01"            # one UserData set
+        b"\xc0"            # value present, h221NonStandard key
+        b"\x00McDn"        # H.221 key: OCTET STRING (4..4), server-to-client
+        + _per_write_length(len(user_data)) + user_data
+    )
+    # ConnectData: choice 0 + T.124 OID {0 0 20 124 0 1}, then the
+    # connectPDU OCTET STRING.
+    return b"\x00\x05\x00\x14\x7c\x00\x01" + _per_write_length(len(ccr)) + ccr
 
-    # GCC Conference Create Response (ConnectGCCPDU)
-    # T.124 ConferenceCreateResponse
-    gcc = bytearray()
-    # ConferenceCreateResponse::nodeID = 0x79F3 (per MS-RDPBCGR 2.2.1.4)
-    gcc += b"\x00\x05\x00\x14\x7c\x00\x01"
-    # BER length of remaining data placeholder -- we'll wrap later
-    inner = bytearray()
-    inner += b"\x2a\x14\x76\x0a\x01\x01\x00\x01\x01\x00\x01\x0c\x00\x00"
-    # userData length (PER)
-    ud_len = len(user_data) + 2  # +2 for the H221Key header
-    inner += struct.pack(">H", ud_len | 0x8000)
-    inner += b"\x4d\x63"  # H221 non-standard key "McDn" (first 2 bytes)
-    inner += user_data
 
-    # Wrap inner with BER length
-    gcc += _ber_write_length(len(inner))
-    gcc += inner
+def _parse_client_channel_count(data: bytes) -> int:
+    """Number of static virtual channels in the client's CS_NET block.
 
-    return bytes(gcc)
+    *data* is the MCS Connect Initial TPKT.  The client data blocks follow
+    the client-to-server H.221 key "Duca" and a PER length.  Returns 0 if
+    the block is absent or malformed.
+    """
+    idx = data.find(b"Duca")
+    if idx < 0 or idx + 5 > len(data):
+        return 0
+    pos = idx + 4
+    pos += 2 if data[pos] & 0x80 else 1
+    end = len(data)
+    for _ in range(32):  # bounded walk over the data blocks
+        if pos + 4 > end:
+            break
+        btype, blen = struct.unpack_from("<HH", data, pos)
+        if blen < 4 or pos + blen > end:
+            break
+        if btype == 0xC003 and blen >= 8:
+            return min(struct.unpack_from("<I", data, pos + 4)[0], _MAX_CHANNELS)
+        pos += blen
+    return 0
 
 
 def _build_mcs_connect_response(server_random: bytes, rsa_key,
@@ -744,6 +852,14 @@ def _parse_ts_info_packet(data: bytes) -> dict | None:
         return None
 
 
+def _config_nla_mode() -> str:
+    try:
+        from config import Config
+        return getattr(Config, "RDP_NLA_MODE", "fallback")
+    except Exception:  # pragma: no cover
+        return "fallback"
+
+
 # ======================================================================
 # RDPHoneypot class
 # ======================================================================
@@ -763,7 +879,18 @@ class RDPHoneypot:
         self.session_recorder = session_recorder
         self.app = app
         self.connection_throttler = connection_throttler
-        self.server_name = self.config.get("server_name", "DESKTOP-HOS7890")
+        # Server name of the configured device persona.
+        self.persona = personas.for_protocol("rdp", self.config)
+        self.server_name = self.persona.get("server_name") or "DESKTOP-HOS7890"
+        # Names and version the NTLM challenge reports on the NLA path.
+        identity = personas.get_persona(self.persona.get("persona"))
+        self.nb_domain = (identity.get("netbios_domain") or "WORKGROUP").upper()
+        self.dns_domain = identity.get("domain") or ""
+        self.fqdn = identity.get("fqdn") or ""
+        self.os_version = tuple(
+            (list(self.persona.get("os_version") or [10, 0, 17763]) + [0, 0, 0])[:3])
+        mode = str(self.config.get("nla_mode") or _config_nla_mode()).strip().lower()
+        self.nla_mode = mode if mode in NLA_MODES else "fallback"
         self._server_socket: socket.socket | None = None
         self._stop_event = threading.Event()
         self._rsa_key = _generate_rsa_512()
@@ -837,7 +964,8 @@ class RDPHoneypot:
 
             # Decide negotiation path based on requested protocols
             req_protocols = cr_info.get("requested_protocols") or 0
-            use_tls = bool(req_protocols & _PROTOCOL_SSL)
+            nla_protocol = self._select_nla(req_protocols, addr[0])
+            use_tls = bool(nla_protocol) or bool(req_protocols & _PROTOCOL_SSL)
 
             # Create session
             if self.session_recorder:
@@ -847,7 +975,11 @@ class RDPHoneypot:
             # Emit connection event (mstshash username, protocols)
             self._emit_connection_event(addr, session_id, cr_info)
 
-            if use_tls:
+            if nla_protocol:
+                # --- CredSSP (NLA): TLS, then NTLM inside TSRequests ---
+                selected_protocol = nla_protocol
+                cc_output = f"X224_CC PROTOCOL_HYBRID{'_EX' if nla_protocol == _PROTOCOL_HYBRID_EX else ''}"
+            elif use_tls:
                 # --- TLS negotiation path ---
                 selected_protocol = _PROTOCOL_SSL
                 cc_output = "X224_CC PROTOCOL_SSL"
@@ -884,6 +1016,10 @@ class RDPHoneypot:
                     logger.debug(
                         "RDP TLS handshake failed for %s", addr[0],
                     )
+                    if (not nla_protocol and self.nla_mode == "fallback"
+                            and req_protocols & (_PROTOCOL_HYBRID | _PROTOCOL_HYBRID_EX)):
+                        # Offered CredSSP, refused plain TLS: it needs NLA.
+                        nla_required.add(addr[0])
                     return
 
                 if self.session_recorder and session_id:
@@ -893,6 +1029,10 @@ class RDPHoneypot:
                         datetime.now(timezone.utc),
                         output="TLS handshake complete",
                     )
+
+            if nla_protocol:
+                self._credssp_exchange(sock, addr, session_id, deadline)
+                return
 
             # ---- Phase 2: MCS Connect Initial / Response ----
             pdu = _recv_tpkt_pdu(sock, deadline)
@@ -914,7 +1054,10 @@ class RDPHoneypot:
 
             # Generate server_random, build and send MCS Connect Response
             server_random = secrets.token_bytes(32)
-            channel_ids = [1004, 1005, 1006]  # virtual channels
+            # One ID per static virtual channel the client asked for: the
+            # client rejects a response with a different count.
+            channel_ids = [_IO_CHANNEL + 1 + i
+                           for i in range(_parse_client_channel_count(pdu))]
             mcs_resp = _build_mcs_connect_response(
                 server_random, self._rsa_key, channel_ids,
                 tls_mode=use_tls,
@@ -939,7 +1082,7 @@ class RDPHoneypot:
             if pdu is None:
                 return
 
-            user_channel = _USER_CHANNEL_BASE
+            user_channel = _IO_CHANNEL + 1 + len(channel_ids)
             confirm = _build_mcs_attach_user_confirm(user_channel)
             sock.sendall(confirm)
 
@@ -1118,6 +1261,104 @@ class RDPHoneypot:
                     return i
 
         return None
+
+    # ------------------------------------------------------------------
+    # CredSSP / NLA
+    # ------------------------------------------------------------------
+
+    def _select_nla(self, requested: int, ip: str = "") -> int:
+        """The CredSSP protocol to select for *requested*, or 0 for none.
+
+        In "fallback" mode a client that also offers TLS gets TLS (it then
+        sends the password itself), unless this source already showed that
+        its client insists on NLA (see ``nla_required``).
+        """
+        offered = requested & (_PROTOCOL_HYBRID | _PROTOCOL_HYBRID_EX)
+        if not offered or self.nla_mode == "off":
+            return 0
+        if (self.nla_mode == "fallback" and requested & _PROTOCOL_SSL
+                and ip not in nla_required):
+            return 0
+        return _PROTOCOL_HYBRID if requested & _PROTOCOL_HYBRID else _PROTOCOL_HYBRID_EX
+
+    def _credssp_exchange(self, sock, addr: tuple, session_id: str | None,
+                          deadline: Deadline) -> dict | None:
+        """Run NTLM inside CredSSP TSRequests until the AUTHENTICATE arrives,
+        record the hash, and refuse the logon.  Returns the credentials."""
+        server_challenge = os.urandom(8)
+        version = 2
+        spnego = False
+        for _ in range(CREDSSP_MAX_ROUNDS):
+            try:
+                raw = credssp.recv_ts_request(sock, deadline)
+                if raw is None:
+                    return None
+                req = credssp.parse_ts_request(raw)
+            except credssp.CredSSPError as exc:
+                logger.debug("RDP CredSSP from %s: %s", addr[0], exc)
+                return None
+            version = max(2, min(int(req["version"]), credssp.MAX_VERSION))
+            token = req["nego_token"] or b""
+            spnego = spnego or ntlm.is_spnego(token)
+            kind = ntlm.message_type(token)
+
+            if kind == ntlm.AUTHENTICATE:
+                creds = ntlm.parse_authenticate(token, server_challenge)
+                self._emit_ntlm_auth_event(addr, session_id, creds)
+                # Refuse the logon (errorCode exists from version 3).
+                if version >= 3:
+                    sock.sendall(credssp.build_ts_request(
+                        version, error_code=credssp.STATUS_LOGON_FAILURE))
+                return creds
+
+            if kind == ntlm.NEGOTIATE:
+                challenge = ntlm.build_challenge(
+                    server_challenge, self.server_name, self.nb_domain, self.os_version,
+                    dns_computer=self.fqdn, dns_domain=self.dns_domain,
+                    flags=ntlm.DEFAULT_FLAGS | ntlm.TARGET_TYPE_SERVER,
+                    client_flags=ntlm.negotiate_flags(token))
+                reply = ntlm.spnego_neg_token_resp(challenge, 1) if spnego else challenge
+            elif spnego:
+                # SPNEGO whose optimistic token is not NTLM (e.g. Kerberos):
+                # pick NTLM and wait for its NEGOTIATE.
+                reply = ntlm.spnego_neg_token_resp(None, 1)
+            else:
+                return None
+            sock.sendall(credssp.build_ts_request(version, nego_token=reply))
+        return None
+
+    def _emit_ntlm_auth_event(self, addr: tuple, session_id: str | None,
+                              creds: dict) -> None:
+        """Authentication event for an NLA logon (same shape as SMB's)."""
+        username = creds.get("username", "")
+        logger.info("RDP NLA auth  user=%s  domain=%s  from=%s",
+                    username or "(none)", creds.get("domain") or "(none)", addr[0])
+        details = {
+            "domain": creds.get("domain", ""),
+            "username": username,
+            "workstation": creds.get("workstation", ""),
+            "auth_method": "CredSSP",
+        }
+        if creds.get("ntlm_hash"):
+            details["ntlm_version"] = creds["ntlm_version"]
+            details["ntlm_hash"] = creds["ntlm_hash"]
+        safe_process_event(self.event_processor, {
+            "event_type": "authentication",
+            "protocol": "rdp",
+            "source_ip": addr[0],
+            "source_port": addr[1],
+            "destination_port": self.port,
+            "severity": classify_auth_severity(username, None),
+            "session_id": session_id,
+            "details": details,
+        })
+        if self.session_recorder and session_id:
+            self.session_recorder.record_command(
+                session_id,
+                f"CREDSSP user={username} domain={creds.get('domain', '')}",
+                datetime.now(timezone.utc),
+                output="(NTLM hash captured, logon refused)",
+            )
 
     def _build_x224_cc(self, selected_protocol: int = _PROTOCOL_RDP) -> bytes:
         """Build a complete TPKT + X.224 Connection Confirm + RDP Negotiation

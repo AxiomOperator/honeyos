@@ -24,7 +24,13 @@ _LISTENERS: dict[str, tuple[str, str]] = {
     "dns": ("services.protocols.dns_honeypot", "DNSHoneypot"),
     "smb": ("services.protocols.smb_honeypot", "SMBHoneypot"),
     "rdp": ("services.protocols.rdp_honeypot", "RDPHoneypot"),
+    "tripwire": ("services.protocols.tripwire_honeypot", "TripwireHoneypot"),
+    "icmp": ("services.protocols.icmp_sensor", "ICMPSensor"),
 }
+
+# Listeners that publish no single port of their own (the tripwire registers
+# each of its ports itself; the ICMP sensor has none).
+_NO_PORT_PROTOCOLS = ("tripwire", "icmp")
 
 # How long start_honeypot waits for a listener to bind its port.
 BIND_WAIT_SECONDS = 5.0
@@ -51,6 +57,9 @@ class HoneypotManager:
         self._lock = threading.Lock()
         if connection_throttler is not None and event_processor is not None:
             connection_throttler.on_global_cap = self._on_global_cap
+        # Port-scan detection spans every listener; give it a way to record.
+        from services.protocols import scan_detector
+        scan_detector.detector.configure(app=app, event_processor=event_processor)
 
     # ------------------------------------------------------------------
     # Public API
@@ -83,6 +92,8 @@ class HoneypotManager:
             listener_cls = self._resolve_class(protocol)
             if listener_cls is None:
                 raise LookupError(f"no listener class for protocol '{protocol}'")
+            if protocol not in _NO_PORT_PROTOCOLS:
+                self._register_external_port(protocol, port)
             instance = listener_cls(
                 port=port,
                 config=honeypot_config.get("config") or {},
@@ -187,6 +198,11 @@ class HoneypotManager:
         from config import Config
 
         honeypots = Honeypot.query.filter_by(enabled=True).all()
+        # The ICMP sensor is seeded disabled (it needs host networking); the
+        # environment switch alone turns it on, since enabling it means
+        # changing the deployment anyway.
+        if getattr(Config, "ICMP_SENSOR_ENABLED", False):
+            honeypots += Honeypot.query.filter_by(enabled=False, protocol="icmp").all()
         for hp in honeypots:
             if not Config.HONEYPOT_ENABLED.get(hp.protocol.lower(), True):
                 logger.info("Honeypot %s (%s) disabled by environment", hp.id, hp.protocol)
@@ -199,6 +215,17 @@ class HoneypotManager:
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _register_external_port(protocol: str, port: int) -> None:
+        """Tell the scan detector which port attackers see for *port*."""
+        from config import Config
+        from services.protocols import scan_detector
+        # Only the default internal port is known to be published as the
+        # protocol's external port; any other honeypot keeps its own number.
+        default_internal = getattr(Config, f"{protocol.upper()}_HONEYPOT_PORT", None)
+        external = Config.EXTERNAL_PORT.get(protocol, port) if port == default_internal else port
+        scan_detector.detector.register_port(port, external, protocol)
 
     @staticmethod
     def _alive(entry: dict) -> bool:

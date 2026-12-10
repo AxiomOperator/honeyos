@@ -23,6 +23,7 @@ import socket
 import struct
 import threading
 
+from services import persona as personas
 from services.protocols._common import (
     Deadline,
     RateLimiter,
@@ -285,8 +286,10 @@ class DNSHoneypot:
         self._binds_done = threading.Event()
 
         # --- Build fake zone data ---
-        self.domain = self.config.get("domain", "corp.local")
-        self.version_string = self.config.get("version", "dnsmasq-2.90")
+        # Zone, version.bind and hostname.bind of the configured persona.
+        self.persona = personas.for_protocol("dns", self.config)
+        self.domain = self.persona.get("domain") or "corp.local"
+        self.version_string = self.persona.get("version") or "dnsmasq-2.90"
         self._zone = self._build_zone()
 
     # ------------------------------------------------------------------
@@ -426,7 +429,7 @@ class DNSHoneypot:
             if qname in ("version.bind", "version.server"):
                 txt = self.version_string
             elif qname in ("hostname.bind", "id.server"):
-                txt = self.config.get("hostname", "ns1")
+                txt = self.persona.get("hostname") or "ns1"
             if txt is not None:
                 records.append(self._answer_rr(QTYPE_TXT, _build_txt_rdata(txt),
                                                rclass=QCLASS_CH, ttl=0))

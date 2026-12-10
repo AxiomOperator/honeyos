@@ -164,6 +164,12 @@ def admit(client: socket.socket, addr: tuple, protocol: str,
     never leak a socket or a slot.
     """
     tracked = False
+    # Every connection counts towards port-scan detection, blocked or not.
+    try:
+        from services.protocols import scan_detector
+        scan_detector.observe(addr[0], client.getsockname()[1], protocol)
+    except Exception:
+        logger.debug("scan detection skipped for %s", addr[0], exc_info=True)
     try:
         if throttler is not None:
             if throttler.is_blocked(addr[0], protocol):

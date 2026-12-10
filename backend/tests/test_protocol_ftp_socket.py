@@ -21,7 +21,9 @@ def ftp(app):
     pasv = free_port()
     hp = FTPHoneypot(port=free_port(), event_processor=processor, app=app,
                      connection_throttler=throttler,
-                     config={"pasv_port_min": pasv, "pasv_port_max": pasv})
+                     config={"pasv_port_min": pasv, "pasv_port_max": pasv,
+                             # These tests exercise commands, not the login policy.
+                             "auth_policy": "always"})
     with patch.object(ftp_mod, "ensure_self_signed_cert", side_effect=OSError("no certs")):
         start(hp)
     yield hp, processor, throttler
@@ -29,10 +31,13 @@ def ftp(app):
 
 
 class Client:
-    def __init__(self, port):
+    def __init__(self, port, login=True):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
         self.buf = b""
         self.read_line()  # banner
+        if login:  # most commands need a login first
+            assert self.cmd("USER tester").startswith("331")
+            assert self.cmd("PASS tester").startswith("230")
 
     def read_line(self) -> str:
         while b"\r\n" not in self.buf:
@@ -121,7 +126,7 @@ def test_parse_port_arg():
 class TestFraming:
     def test_pipelined_user_and_pass(self, ftp):
         hp, processor, _ = ftp
-        c = Client(hp.port)
+        c = Client(hp.port, login=False)
         try:
             c.sock.sendall(b"USER alice\r\nPASS s3cret\r\n")
             assert c.read_line().startswith("331")
@@ -131,7 +136,8 @@ class TestFraming:
         # The reply is sent before the event is recorded, so wait for it.
         assert wait_for(lambda: processor.of_type("authentication"))
         auth = processor.of_type("authentication")[-1]
-        assert auth["details"] == {"username": "alice", "password": "s3cret"}
+        assert auth["details"]["username"] == "alice"
+        assert auth["details"]["password"] == "s3cret"
 
     def test_command_split_across_segments(self, ftp):
         hp, _, _ = ftp
@@ -223,11 +229,11 @@ class TestLifetime:
 
     def test_event_failures_do_not_kill_session(self, app):
         hp = FTPHoneypot(port=free_port(), event_processor=RecordingProcessor(fail=True), app=app,
-                         )
+                         config={"auth_policy": "always"})
         with patch.object(ftp_mod, "ensure_self_signed_cert", side_effect=OSError):
             start(hp)
         try:
-            c = Client(hp.port)
+            c = Client(hp.port, login=False)
             c.cmd("USER a")
             assert c.cmd("PASS b").startswith("230")
             assert c.cmd("NOOP").startswith("200")

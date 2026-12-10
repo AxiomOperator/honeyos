@@ -11,6 +11,8 @@ import ssl
 import threading
 from datetime import datetime, timezone
 
+from services import persona as personas
+from services.protocols import auth_policy
 from services.protocols._common import (
     Deadline,
     LineReader,
@@ -184,6 +186,14 @@ def _fake_file_content(filename: str, size: int = 0) -> bytes:
     return line * reps
 
 
+# Commands a client may send before logging in (vsftpd's set, roughly).
+_PRE_LOGIN_COMMANDS = frozenset({
+    "USER", "PASS", "QUIT", "FEAT", "AUTH", "PBSZ", "PROT", "OPTS", "NOOP", "HELP",
+})
+# Seconds to wait before "530 Login incorrect.", as real servers do.
+LOGIN_FAILURE_DELAY = 1.0
+
+
 class FTPHoneypot:
     """
     Socket-based FTP honeypot implementing the minimum set of FTP
@@ -205,6 +215,13 @@ class FTPHoneypot:
         self._tls_context: ssl.SSLContext | None = None
 
         self.bound = threading.Event()
+
+        # Banner and system type of the configured device persona.
+        self.persona = personas.for_protocol("ftp", self.config)
+        banner = (self.persona.get("banner") or self.BANNER).strip()
+        self.banner = banner if banner.startswith("220") else f"220 {banner}"
+        self.syst = ("215 Windows_NT" if "Microsoft" in banner
+                     else "215 UNIX Type: L8")
 
         # Passive-mode data channel settings.
         # pasv_address: IP to advertise in PASV responses.  Inside Docker the
@@ -405,7 +422,7 @@ class FTPHoneypot:
         deadline = Deadline()
         try:
             deadline.apply(client_sock)
-            client_sock.sendall(self.BANNER.encode())
+            client_sock.sendall(f"{self.banner}\r\n".encode())
 
             # Start session
             if self.session_recorder:
@@ -413,6 +430,7 @@ class FTPHoneypot:
                 session_id = sess.id
 
             authenticated = False
+            gate = auth_policy.new_gate("ftp", self.config)
             # Commands are framed by CRLF, not by recv() boundaries: a
             # pipelined "USER a\r\nPASS b\r\n" is two commands.
             reader = LineReader(client_sock, deadline)
@@ -440,17 +458,27 @@ class FTPHoneypot:
 
                 # --- FTP command handling --------------------------------
 
-                if cmd == "USER":
+                if not authenticated and cmd not in _PRE_LOGIN_COMMANDS:
+                    reply = "530 Please login with USER and PASS."
+                    client_sock.sendall(b"530 Please login with USER and PASS.\r\n")
+
+                elif cmd == "USER":
                     username = arg
                     reply = "331 Password required"
                     client_sock.sendall(b"331 Password required\r\n")
 
                 elif cmd == "PASS":
                     password = arg
-                    authenticated = True
-                    reply = "230 Login successful"
-                    client_sock.sendall(b"230 Login successful\r\n")
-                    logger.info("FTP login  user=%s  pass=%s  from=%s", username, password, addr[0])
+                    accepted = gate.attempt(username, password)
+                    if accepted:
+                        authenticated = True
+                        reply = "230 Login successful"
+                    else:
+                        self._stop_event.wait(LOGIN_FAILURE_DELAY)
+                        reply = "530 Login incorrect."
+                    client_sock.sendall(f"{reply}\r\n".encode())
+                    logger.info("FTP login  user=%s  pass=%s  from=%s  accepted=%s",
+                                username, password, addr[0], accepted)
 
                     if self.event_processor:
                         safe_process_event(self.event_processor, {
@@ -461,12 +489,19 @@ class FTPHoneypot:
                             "destination_port": self.port,
                             "severity": classify_auth_severity(username, password),
                             "session_id": session_id,
-                            "details": {"username": username, "password": password},
+                            "details": {"username": username, "password": password,
+                                        "accepted": accepted, "attempt": gate.attempts},
                         })
+                    if gate.exhausted:
+                        if self.session_recorder and session_id:
+                            self.session_recorder.record_command(
+                                session_id, line, cmd_time, output=reply,
+                            )
+                        break
 
                 elif cmd == "SYST":
-                    reply = "215 UNIX Type: L8"
-                    client_sock.sendall(b"215 UNIX Type: L8\r\n")
+                    reply = self.syst
+                    client_sock.sendall(f"{self.syst}\r\n".encode())
 
                 elif cmd == "FEAT":
                     feat_lines = ["211-Features:"]

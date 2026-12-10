@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from config import Config
 from services import deception
+from services import persona as personas
 from services.protocols._common import safe_process_event, watchdog
 
 logger = logging.getLogger(__name__)
@@ -133,6 +134,50 @@ def apache_error_page(code: int, host: str, port: int) -> str:
     )
 
 
+_NGINX_ERROR = """<html>
+<head><title>{code} {title}</title></head>
+<body>
+<center><h1>{code} {title}</h1></center>
+<hr><center>{server}</center>
+</body>
+</html>
+"""
+
+_IIS_ERROR = """<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1"/>
+<title>{code} - {title}</title>
+</head>
+<body>
+<div id="header"><h1>Server Error</h1></div>
+<div id="content">
+ <div class="content-container"><fieldset>
+  <h2>{code} - {title}</h2>
+  <h3>{message}</h3>
+ </fieldset></div>
+</div>
+</body>
+</html>
+"""
+
+
+def error_page(code: int, host: str, port: int, server: str,
+               style: str = "apache") -> str:
+    """Render the error page for *code* the way *style*'s server would."""
+    title, message = _ERROR_TEXT.get(
+        code, ("Error", "The server encountered an internal error."))
+    if style == "nginx":
+        # nginx prints only the product token, not the full version.
+        return _NGINX_ERROR.format(code=code, title=title,
+                                   server=html.escape(server.split("/", 1)[0]))
+    if style == "iis":
+        return _IIS_ERROR.format(code=code, title=title, message=message)
+    return _APACHE_ERROR.format(code=code, title=title, message=message,
+                                server=html.escape(server),
+                                host=html.escape(host), port=port)
+
+
 # Back-compat: the plain 404 page (host/port filled in per request now).
 _NOT_FOUND = apache_error_page(404, "localhost", 80)
 
@@ -155,6 +200,11 @@ class _HoneypotHTTPServer(ThreadingHTTPServer):
     def process_request(self, request, client_address):
         throttler = self.honeypot.connection_throttler
         ip = client_address[0]
+        try:
+            from services.protocols import scan_detector
+            scan_detector.observe(ip, self.honeypot.port, self.honeypot.PROTOCOL)
+        except Exception:
+            logger.debug("scan detection skipped for %s", ip, exc_info=True)
         if throttler is not None and not throttler.track_connect(ip, self.honeypot.PROTOCOL):
             self.shutdown_request(request)
             return
@@ -202,6 +252,10 @@ def _make_handler(honeypot):
         server_version = SERVER_VERSION
         sys_version = SYS_VERSION
         protocol_version = "HTTP/1.1"
+
+        def version_string(self):
+            """The persona's Server header."""
+            return honeypot.server_header
         timeout = READ_TIMEOUT_SECONDS
 
         def log_message(self, format, *args):
@@ -243,8 +297,8 @@ def _make_handler(honeypot):
                 self.wfile.write(content)
 
         def _error(self, code, head_only=False):
-            self._send(code, apache_error_page(code, self._host(),
-                                               honeypot.external_port),
+            self._send(code, error_page(code, self._host(), honeypot.external_port,
+                                        honeypot.server_header, honeypot.error_style),
                        head_only=head_only)
 
         def send_error(self, code, message=None, explain=None):
@@ -308,8 +362,8 @@ def _make_handler(honeypot):
             if bait is not None:
                 self._send(200, bait[0], content_type=bait[1], head_only=head_only)
             elif path in LOGIN_PATHS:
-                self._send(200, _LOGIN_PAGE, content_type="text/html; charset=UTF-8",
-                           head_only=head_only)
+                self._send(200, honeypot.login_page,
+                           content_type="text/html; charset=UTF-8", head_only=head_only)
             else:
                 self._error(404, head_only=head_only)
 
@@ -381,6 +435,11 @@ class HTTPHoneypot:
         self._bait: dict = {}
         self.external_port = Config.EXTERNAL_PORT.get(self.PROTOCOL, port)
         self.bound = threading.Event()
+        # Server header, error-page style and login page of the persona.
+        self.persona = personas.for_protocol(self.PROTOCOL, self.config)
+        self.server_header = self.persona.get("server") or f"{SERVER_VERSION} {SYS_VERSION}"
+        self.error_style = self.persona.get("error_style") or "apache"
+        self.login_page = self.persona.get("login_page") or _LOGIN_PAGE
 
     def _ssl_context(self) -> ssl.SSLContext | None:
         return None

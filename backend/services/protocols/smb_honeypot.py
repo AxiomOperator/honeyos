@@ -13,9 +13,10 @@ import os
 import socket
 import struct
 import threading
-import time
 from datetime import datetime, timezone
 
+from services import persona as personas
+from services.protocols import ntlm
 from services.protocols._common import (
     Deadline,
     accept_loop,
@@ -55,26 +56,14 @@ _STATUS_ACCESS_DENIED = 0xC0000022
 _STATUS_BAD_NETWORK_NAME = 0xC00000CC
 _STATUS_NOT_SUPPORTED = 0xC00000BB
 
-# NTLMSSP constants
-_NTLMSSP_SIGNATURE = b"NTLMSSP\x00"
-_NTLMSSP_NEGOTIATE = 1
-_NTLMSSP_CHALLENGE = 2
-_NTLMSSP_AUTH = 3
-
-# NTLMSSP negotiate flags
-_NTLMSSP_FLAGS = (
-    0x00000001  # NEGOTIATE_UNICODE
-    | 0x00000002  # NEGOTIATE_OEM
-    | 0x00000004  # REQUEST_TARGET
-    | 0x00000200  # NEGOTIATE_NTLM
-    | 0x00008000  # NEGOTIATE_ALWAYS_SIGN
-    | 0x00080000  # NEGOTIATE_NTLM2 (extended session security)
-    | 0x00800000  # NEGOTIATE_TARGET_INFO
-)
-
-# OIDs (DER content bytes, without tag/length)
-_OID_SPNEGO = b"\x2b\x06\x01\x05\x05\x02"                      # 1.3.6.1.5.5.2
-_OID_NTLMSSP = b"\x2b\x06\x01\x04\x01\x82\x37\x02\x02\x0a"     # 1.3.6.1.4.1.311.2.2.10
+# NTLMSSP / SPNEGO (shared with the RDP CredSSP code: services/protocols/ntlm.py)
+_NTLMSSP_SIGNATURE = ntlm.SIGNATURE
+_NTLMSSP_NEGOTIATE = ntlm.NEGOTIATE
+_NTLMSSP_CHALLENGE = ntlm.CHALLENGE
+_NTLMSSP_AUTH = ntlm.AUTHENTICATE
+_NTLMSSP_FLAGS = ntlm.DEFAULT_FLAGS
+_OID_SPNEGO = ntlm.OID_SPNEGO
+_OID_NTLMSSP = ntlm.OID_NTLMSSP
 
 # SMB1 capabilities: extended security, NT status, large files, unicode...
 _SMB1_CAPABILITIES = 0x8000F3FD
@@ -84,46 +73,11 @@ MAX_MESSAGE_BYTES = 65536
 SESSION_SECONDS = 120
 IDLE_SECONDS = 30
 
-# Seconds between 1601-01-01 and the Unix epoch.
-_EPOCH_AS_FILETIME = 11644473600
-
-
-def _filetime_now() -> int:
-    return int((time.time() + _EPOCH_AS_FILETIME) * 10_000_000)
-
-
-# ---------------------------------------------------------------------------
-# DER helpers
-# ---------------------------------------------------------------------------
-
-def _der_len(n: int) -> bytes:
-    if n < 0x80:
-        return bytes([n])
-    body = n.to_bytes((n.bit_length() + 7) // 8, "big")
-    return bytes([0x80 | len(body)]) + body
-
-
-def _der(tag: int, content: bytes) -> bytes:
-    return bytes([tag]) + _der_len(len(content)) + content
-
-
-def _spnego_neg_token_init() -> bytes:
-    """GSS-API InitialContextToken carrying a SPNEGO NegTokenInit that
-    offers NTLMSSP (RFC 4178 / RFC 2743)."""
-    mech_types = _der(0x30, _der(0x06, _OID_NTLMSSP))
-    neg_token_init = _der(0x30, _der(0xA0, mech_types))
-    return _der(0x60, _der(0x06, _OID_SPNEGO) + _der(0xA0, neg_token_init))
-
-
-def _spnego_neg_token_resp(token: bytes | None, state: int) -> bytes:
-    """SPNEGO NegTokenResp: negState (0 completed, 1 incomplete, 2 reject),
-    supportedMech, and optional responseToken."""
-    fields = _der(0xA0, _der(0x0A, bytes([state])))
-    if state == 1:
-        fields += _der(0xA1, _der(0x06, _OID_NTLMSSP))
-    if token:
-        fields += _der(0xA2, _der(0x04, token))
-    return _der(0xA1, _der(0x30, fields))
+_filetime_now = ntlm.filetime_now
+_der_len = ntlm.der_len
+_der = ntlm.der
+_spnego_neg_token_init = ntlm.spnego_neg_token_init
+_spnego_neg_token_resp = ntlm.spnego_neg_token_resp
 
 
 # ---------------------------------------------------------------------------
@@ -144,8 +98,12 @@ class SMBHoneypot:
         self.session_recorder = session_recorder
         self.app = app
         self.connection_throttler = connection_throttler
-        self.server_name = self.config.get("server_name", "FILESERVER")
-        self.domain = self.config.get("domain", "WORKGROUP")
+        # Server/domain names and OS version of the configured persona.
+        self.persona = personas.for_protocol("smb", self.config)
+        self.server_name = self.persona.get("server_name") or "FILESERVER"
+        self.domain = self.persona.get("domain") or "WORKGROUP"
+        major, minor, build = (list(self.persona.get("os_version") or [10, 0, 14393]) + [0, 0, 0])[:3]
+        self.os_version = (int(major), int(minor), int(build))
         self._server_socket: socket.socket | None = None
         self._stop_event = threading.Event()
         # A real server's GUID is stable; the NTLM challenge is not.
@@ -557,42 +515,12 @@ class SMBHoneypot:
 
     def _build_ntlmssp_challenge(self, challenge: bytes | None = None) -> bytes:
         """Build NTLMSSP Type 2 (challenge) message."""
-        if challenge is None:
-            challenge = os.urandom(8)
-        target_name = self.domain.encode("utf-16-le")
-
-        # Target info (AV pairs)
-        target_info = bytearray()
-        domain_bytes = self.domain.encode("utf-16-le")
-        target_info.extend(struct.pack("<HH", 0x0002, len(domain_bytes)))   # NbDomainName
-        target_info.extend(domain_bytes)
-        server_bytes = self.server_name.encode("utf-16-le")
-        target_info.extend(struct.pack("<HH", 0x0001, len(server_bytes)))   # NbComputerName
-        target_info.extend(server_bytes)
-        target_info.extend(struct.pack("<HHQ", 0x0007, 8, _filetime_now()))  # Timestamp
-        target_info.extend(struct.pack("<HH", 0x0000, 0))                   # EOL
-
-        target_name_offset = 56  # header (48) + version (8)
-        target_info_offset = target_name_offset + len(target_name)
-
-        msg = bytearray(_NTLMSSP_SIGNATURE)
-        msg.extend(struct.pack("<I", _NTLMSSP_CHALLENGE))
-        msg.extend(struct.pack("<HHI", len(target_name), len(target_name), target_name_offset))
-        msg.extend(struct.pack("<I", _NTLMSSP_FLAGS | 0x02000000))  # + NEGOTIATE_VERSION
-        msg.extend(challenge)
-        msg.extend(b"\x00" * 8)  # reserved
-        msg.extend(struct.pack("<HHI", len(target_info), len(target_info), target_info_offset))
-        msg.extend(struct.pack("<BBHBBBB", 10, 0, 14393, 0, 0, 0, 15))  # version: 10.0.14393
-        msg.extend(target_name)
-        msg.extend(target_info)
-        return bytes(msg)
+        return ntlm.build_challenge(challenge or os.urandom(8), self.server_name,
+                                    self.domain, self.os_version)
 
     def _find_ntlmssp_type(self, payload: bytes) -> int | None:
         """Find NTLMSSP message type in an SMB payload."""
-        idx = payload.find(_NTLMSSP_SIGNATURE)
-        if idx < 0 or idx + 12 > len(payload):
-            return None
-        return struct.unpack_from("<I", payload, idx + 8)[0]
+        return ntlm.message_type(payload)
 
     def _parse_ntlmssp_auth(self, payload: bytes, challenge: bytes | None = None) -> dict:
         """Parse NTLMSSP Type 3 (authenticate) and extract credentials.
@@ -601,48 +529,7 @@ class SMBHoneypot:
         given, the client's response is also returned as a hashcat-format
         NetNTLMv1/v2 hash in ``ntlm_hash`` (mode 5500 / 5600).
         """
-        creds: dict = {
-            "domain": "",
-            "username": "",
-            "workstation": "",
-        }
-
-        idx = payload.find(_NTLMSSP_SIGNATURE)
-        if idx < 0 or idx + 52 > len(payload):
-            return creds
-
-        base = idx
-
-        def field(offset: int) -> bytes:
-            length, _, off = struct.unpack_from("<HHI", payload, base + offset)
-            start = base + off
-            if length == 0 or start + length > len(payload):
-                return b""
-            return payload[start:start + length]
-
-        try:
-            lm = field(12)
-            nt = field(20)
-            creds["domain"] = field(28).decode("utf-16-le", errors="replace")
-            creds["username"] = field(36).decode("utf-16-le", errors="replace")
-            creds["workstation"] = field(44).decode("utf-16-le", errors="replace")
-        except (struct.error, UnicodeDecodeError):
-            return creds
-
-        if challenge and creds["username"] and nt:
-            user, dom = creds["username"], creds["domain"]
-            if len(nt) > 24:
-                creds["ntlm_version"] = "NetNTLMv2"
-                creds["ntlm_hash"] = (
-                    f"{user}::{dom}:{challenge.hex()}:{nt[:16].hex()}:{nt[16:].hex()}"
-                )
-            elif len(nt) == 24:
-                creds["ntlm_version"] = "NetNTLMv1"
-                creds["ntlm_hash"] = (
-                    f"{user}::{dom}:{lm.hex()}:{nt.hex()}:{challenge.hex()}"
-                )
-
-        return creds
+        return ntlm.parse_authenticate(payload, challenge)
 
     def _extract_tree_path(self, payload: bytes) -> str:
         """Try to extract the share path from a tree connect request."""

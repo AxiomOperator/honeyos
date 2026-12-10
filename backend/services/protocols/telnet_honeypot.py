@@ -13,6 +13,8 @@ import struct
 import threading
 from datetime import datetime, timezone
 
+from services import persona as personas
+from services.protocols import auth_policy
 from services.protocols._common import (
     MAX_LINE_BYTES,
     Deadline,
@@ -118,6 +120,48 @@ _ARM_ELF_HEADER: bytes = (
         30,           # e_shnum
         27,           # e_shstrndx
     )
+)
+
+
+# Valid 64-byte x86-64 little-endian ELF header (a PIE executable such as
+# /bin/ls on a current distribution), for personas that report x86_64.
+_X86_64_ELF_HEADER: bytes = (
+    b"\x7fELF"              # e_ident: magic
+    b"\x02\x01\x01\x00"     # ELFCLASS64, ELFDATA2LSB, EV_CURRENT, SYSV ABI
+    + b"\x00" * 8            # EI_ABIVERSION + padding
+    + struct.pack(
+        "<HHIQQQIHHHHHH",
+        3,            # e_type: ET_DYN (PIE)
+        0x3E,         # e_machine: EM_X86_64 (62)
+        1,            # e_version: EV_CURRENT
+        0x6AB0,       # e_entry
+        0x40,         # e_phoff (64)
+        0x22438,      # e_shoff
+        0,            # e_flags
+        0x40,         # e_ehsize (64)
+        0x38,         # e_phentsize (56)
+        13,           # e_phnum
+        0x40,         # e_shentsize (64)
+        31,           # e_shnum
+        30,           # e_shstrndx
+    )
+)
+
+_X86_64_CPUINFO = (
+    "processor\t: 0\n"
+    "vendor_id\t: GenuineIntel\n"
+    "cpu family\t: 6\n"
+    "model\t\t: 85\n"
+    "model name\t: Intel(R) Xeon(R) Silver 4210R CPU @ 2.40GHz\n"
+    "stepping\t: 7\n"
+    "cpu MHz\t\t: 2394.374\n"
+    "cache size\t: 14080 KB\n"
+    "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov "
+    "pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm "
+    "constant_tsc rep_good nopl xtopology cpuid pni pclmulqdq ssse3 fma cx16 "
+    "pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor "
+    "lahf_lm abm 3dnowprefetch avx2 bmi1 bmi2 avx512f\n"
+    "bogomips\t: 4788.74"
 )
 
 
@@ -288,6 +332,10 @@ class TelnetStream:
         return line.decode("utf-8", errors="replace")
 
 
+# Seconds to wait before "Login incorrect", like login(1).
+LOGIN_FAILURE_DELAY = 1.0
+
+
 class TelnetHoneypot:
     """Fake telnet server recording credentials and commands."""
 
@@ -305,6 +353,26 @@ class TelnetHoneypot:
         self._server_socket: socket.socket | None = None
         self._stop_event = threading.Event()
         self.bound = threading.Event()
+        # Banner, login prompt, shell prompt and identity commands of the
+        # configured device persona; the BusyBox emulation below stays.
+        self.persona = personas.for_protocol("telnet", self.config)
+        ssh_side = personas.for_protocol("ssh", self.config)
+        identity = ssh_side.get("commands", {})
+        if ssh_side.get("uname"):
+            # Unix-like persona: keep the telnet user's own answers, take
+            # only what identifies the host.
+            identity = {k: v for k, v in identity.items()
+                        if k in ("hostname", "uname -a", "uname", "ifconfig", "uptime")}
+        self._responses = {**_COMMAND_RESPONSES,
+                           **{k: v.rstrip("\n") for k, v in identity.items()}}
+        # Architecture follows the persona, so `uname -m`, /proc/cpuinfo and
+        # the ELF header bots read all agree.
+        if "x86_64" in (ssh_side.get("uname") or ""):
+            self._elf_header = _X86_64_ELF_HEADER
+            self._responses["uname -m"] = "x86_64"
+            self._responses["cat /proc/cpuinfo"] = _X86_64_CPUINFO
+        else:
+            self._elf_header = _ARM_ELF_HEADER
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -353,37 +421,50 @@ class TelnetHoneypot:
             stream.drain_negotiation()
 
             # Banner
-            client_sock.sendall(self.BANNER.encode())
+            banner = self.persona.get("banner", "")
+            client_sock.sendall(f"\r\n{banner}\r\n\r\n".encode() if banner else b"\r\n")
 
-            # Login
-            client_sock.sendall(b"login: ")
-            username = stream.readline()
-            if username is None:
-                return
-            client_sock.sendall(b"Password: ")
-            password = stream.readline(echo=False)
-            if password is None:
-                password = ""
+            # Login: every attempt is recorded; the auth policy decides
+            # which one gets in.
+            gate = auth_policy.new_gate("telnet", self.config)
+            login_prompt = (self.persona.get("login_prompt") or "login: ").encode()
+            while True:
+                client_sock.sendall(login_prompt)
+                username = stream.readline()
+                if username is None:
+                    return
+                client_sock.sendall(b"Password: ")
+                password = stream.readline(echo=False)
+                if password is None:
+                    password = ""
+                accepted = gate.attempt(username, password)
 
-            # Log credential attempt
-            if self.event_processor:
-                safe_process_event(self.event_processor, {
-                    "event_type": "authentication",
-                    "protocol": "telnet",
-                    "source_ip": addr[0],
-                    "source_port": addr[1],
-                    "destination_port": self.port,
-                    "severity": classify_auth_severity(username, password),
-                    "details": {"username": username, "password": password},
-                })
+                if self.event_processor:
+                    safe_process_event(self.event_processor, {
+                        "event_type": "authentication",
+                        "protocol": "telnet",
+                        "source_ip": addr[0],
+                        "source_port": addr[1],
+                        "destination_port": self.port,
+                        "severity": classify_auth_severity(username, password),
+                        "details": {"username": username, "password": password,
+                                    "accepted": accepted, "attempt": gate.attempts},
+                    })
+                if accepted:
+                    break
+                # Real login(1) pauses before saying no.
+                self._stop_event.wait(LOGIN_FAILURE_DELAY)
+                client_sock.sendall(b"\r\nLogin incorrect\r\n")
+                if gate.exhausted:
+                    return
 
             # Start session
             if self.session_recorder:
                 sess = self.session_recorder.start_session(addr[0], "telnet")
                 session_id = sess.id
 
-            client_sock.sendall(b"\r\nLogin successful.\r\n")
-            prompt = f"{self.FAKE_HOSTNAME}> ".encode()
+            client_sock.sendall(b"\r\n")
+            prompt = (self.persona.get("prompt") or f"{self.FAKE_HOSTNAME}> ").encode()
             client_sock.sendall(prompt)
 
             # Command loop
@@ -564,14 +645,14 @@ class TelnetHoneypot:
             return self._handle_download(cmd, base_name)
 
         # --- Static response table ---
-        response = _COMMAND_RESPONSES.get(cmd)
+        response = self._responses.get(cmd)
         if response is not None:
             return response, True
 
         # Also try with resolved base path (e.g. "/bin/ls" -> "ls")
         if "/" in base:
             short_cmd = base_name + cmd[len(base):]
-            response = _COMMAND_RESPONSES.get(short_cmd)
+            response = self._responses.get(short_cmd)
             if response is not None:
                 return response, True
 
@@ -641,7 +722,7 @@ class TelnetHoneypot:
         their content; everything else returns the standard BusyBox error.
         """
         # Check static responses first (e.g. "cat /etc/passwd")
-        response = _COMMAND_RESPONSES.get(cmd)
+        response = self._responses.get(cmd)
         if response is not None:
             return response, True
 
@@ -682,20 +763,20 @@ class TelnetHoneypot:
         """
         # cat /bin/ls  or  cat /bin/busybox  (pipe already stripped)
         if cmd in ("cat /bin/ls", "cat /bin/busybox"):
-            return _ARM_ELF_HEADER + b"\x00" * 200, True
+            return self._elf_header + b"\x00" * 200, True
 
         # hexdump with /bin/ls or /bin/busybox
         if cmd.startswith("hexdump") and (
             "/bin/ls" in cmd or "/bin/busybox" in cmd
         ):
-            return self._format_hexdump(_ARM_ELF_HEADER), True
+            return self._format_hexdump(self._elf_header), True
 
         # dd with if=/bin/ls or if=/bin/busybox
         if cmd.startswith("dd") and (
             "if=/bin/ls" in cmd or "if=/bin/busybox" in cmd
         ):
             stats = b"1+0 records in\n1+0 records out\n52 bytes transferred"
-            return _ARM_ELF_HEADER + b"\n" + stats, True
+            return self._elf_header + b"\n" + stats, True
 
         return None
 

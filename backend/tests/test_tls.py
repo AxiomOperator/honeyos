@@ -19,8 +19,12 @@ def _restore_tls_paths():
     tls.CERT_DIR, tls.CERT_FILE, tls.KEY_FILE = saved
 
 
-def _load(monkeypatch, tmp_path, cn=None):
+def _load(monkeypatch, tmp_path, cn=None, persona=None):
     monkeypatch.setenv("HONEYOS_DATA_DIR", str(tmp_path))
+    if persona is None:
+        monkeypatch.delenv("PERSONA", raising=False)
+    else:
+        monkeypatch.setenv("PERSONA", persona)
     if cn is None:
         monkeypatch.delenv("TLS_CERT_CN", raising=False)
     else:
@@ -42,7 +46,22 @@ def test_new_cert_does_not_name_honeyos(monkeypatch, tmp_path):
     cert_path, _ = tls.ensure_self_signed_cert()
     cert, text = _cert_text(cert_path)
     assert "honeyos" not in text.lower()
-    assert cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "localhost"
+    # Named after the default persona (ubuntu-server).
+    assert cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value ==         "srv-app01.corp.local"
+
+
+def test_cert_follows_persona_and_regenerates_on_change(monkeypatch, tmp_path):
+    tls = _load(monkeypatch, tmp_path, persona="windows-file-server")
+    cert_path, _ = tls.ensure_self_signed_cert()
+    cert, text = _cert_text(cert_path)
+    assert cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "fs01.corp.local"
+    first = open(cert_path, "rb").read()
+
+    monkeypatch.setenv("PERSONA", "synology-nas")
+    tls.ensure_self_signed_cert()
+    cert, text = _cert_text(cert_path)
+    assert cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "nas01.local"
+    assert open(cert_path, "rb").read() != first
 
 
 def test_common_name_from_env(monkeypatch, tmp_path):

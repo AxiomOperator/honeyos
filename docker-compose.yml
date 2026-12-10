@@ -28,6 +28,26 @@ services:
       - "445:4450"    # SMB honeypot
       - "3389:3390"   # RDP honeypot
       - "40000-40049:40000-40049"  # FTP passive data ports
+      # Tripwires: silent listeners on ports nothing legitimate should touch;
+      # any connection is logged. Must match TRIPWIRE_TCP_PORTS and
+      # TRIPWIRE_UDP_PORTS (external:internal). Docker will not start the
+      # container if one of these host ports is already in use (e.g. a VNC
+      # server on 5900): delete that line here and from TRIPWIRE_*_PORTS.
+      - "135:40135"     # MS-RPC
+      - "139:40139"     # NetBIOS session
+      - "1433:41433"    # MSSQL
+      - "1521:41521"    # Oracle
+      - "2375:42375"    # Docker API
+      - "5900:45900"    # VNC
+      - "5985:45985"    # WinRM
+      - "6379:46379"    # Redis
+      - "8888:48888"    # HTTP alt
+      - "9200:49200"    # Elasticsearch
+      - "11211:41211"   # Memcached
+      - "27017:47017"   # MongoDB
+      - "161:40161/udp"   # SNMP
+      - "1900:41900/udp"  # SSDP
+      - "5060:45060/udp"  # SIP
     volumes:
       - ./data:/data
     env_file:

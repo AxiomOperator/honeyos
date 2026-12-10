@@ -11,8 +11,9 @@ Two independent mechanisms:
    are evicted so the table cannot grow without bound.
 
 2. **Connection limit**: If an IP holds >= MAX_CONNECTIONS_PER_IP concurrent
-   connections (across all protocols), refuse the new connection and block
-   the IP on *that connection's protocol* for THROTTLE_BLOCK_SECONDS.
+   connections (across all protocols), refuse just the new connection.  No
+   block is created: blocking a scanner's parallel probes for an hour would
+   blind the honeypot and show up in nmap as "tcpwrapped".
 
 A global cap (MAX_TOTAL_CONNECTIONS) bounds concurrent handler threads.  When
 it is hit, the optional ``on_global_cap`` callback is invoked (rate-limited)
@@ -38,6 +39,7 @@ class ConnectionThrottler:
     """Thread-safe in-memory connection throttler with DB persistence."""
 
     GLOBAL_CAP_NOTIFY_SECONDS = 60
+    REFUSAL_LOG_SECONDS = 60
 
     def __init__(self, app=None) -> None:
         self._lock = threading.Lock()
@@ -55,6 +57,9 @@ class ConnectionThrottler:
         # refuses a connection; at most once per GLOBAL_CAP_NOTIFY_SECONDS.
         self.on_global_cap: Callable[[str, str, int], None] | None = None
         self.global_cap_refusals = 0
+        # Connections refused by the per-IP limit (no block is created).
+        self.per_ip_refusals = 0
+        self._last_refusal_log: dict[str, float] = {}
         self._last_cap_notify = float("-inf")
         self._app = app
         if app is not None:
@@ -281,10 +286,7 @@ class ConnectionThrottler:
     def track_connect(self, ip: str, protocol: str) -> bool:
         """Register a new connection.  Returns True if allowed, False if
         the IP has reached MAX_CONNECTIONS_PER_IP or the global cap has
-        been reached.
-
-        When the per-IP limit is hit the IP is blocked on *protocol* for
-        THROTTLE_BLOCK_SECONDS (same duration as the event throttle).
+        been reached.  Only that connection is refused; nothing is blocked.
         """
         # Global cap — non-blocking acquire
         if not self._global_semaphore.acquire(blocking=False):
@@ -292,26 +294,26 @@ class ConnectionThrottler:
             return False
 
         limit = Config.MAX_CONNECTIONS_PER_IP
-        persist = False
-        duration = 0
         allowed = True
+        log_refusal = False
+        now = time.monotonic()
 
         with self._lock:
             current = self._active.get(ip, 0)
             if current >= limit:
-                # Trigger a time-based block on this protocol
-                key = (ip, protocol)
-                if key not in self._blocked_until:
-                    duration = Config.THROTTLE_BLOCK_SECONDS
-                    self._blocked_until[key] = time.monotonic() + duration
-                    self._counts.pop(key, None)
-                    persist = True
-                    logger.warning(
-                        "Connection limit reached: %s has %d active "
-                        "connections — blocked %s for %ds",
-                        ip, current, protocol, duration,
-                    )
+                # Refuse only this connection.  No long block: a scanner's
+                # parallel probes would otherwise get every port blocked for
+                # an hour, which both blinds the honeypot and shows up as
+                # "tcpwrapped" in nmap -- a tell.  Floods are still handled
+                # by the event-volume throttle.
                 allowed = False
+                self.per_ip_refusals += 1
+                last = self._last_refusal_log.get(ip, 0.0)
+                if now - last >= self.REFUSAL_LOG_SECONDS:
+                    self._last_refusal_log[ip] = now
+                    log_refusal = True
+                if len(self._last_refusal_log) > 10_000:
+                    self._last_refusal_log.clear()
             else:
                 self._active[ip] = current + 1
                 self._global_active += 1
@@ -319,9 +321,11 @@ class ConnectionThrottler:
         if not allowed:
             # Release the semaphore slot we acquired above
             self._global_semaphore.release()
-
-        if persist:
-            self._persist_block(ip, protocol, duration)
+            if log_refusal:
+                logger.info(
+                    "Connection limit: %s already has %d connections; "
+                    "refusing an extra %s connection", ip, limit, protocol,
+                )
 
         return allowed
 

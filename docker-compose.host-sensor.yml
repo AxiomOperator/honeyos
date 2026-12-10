@@ -1,0 +1,55 @@
+# Host-network sensor mode: adds ping and ARP ping-sweep detection.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.host-sensor.yml up -d
+#
+# (or put COMPOSE_FILE=docker-compose.yml:docker-compose.host-sensor.yml in
+# .env so plain `docker compose` commands use it).
+#
+# The ICMP sensor reads raw ICMP and ARP packets, which needs the host's
+# network namespace and the NET_RAW capability.  With host networking there
+# is no port publishing, so:
+#
+#   * every listener binds its standard port directly on the host (the
+#     environment below moves them; NET_BIND_SERVICE allows ports < 1024).
+#     Move the host's own sshd off port 22 first, and check nothing else on
+#     the host uses 21, 23, 53, 80, 443, 445, 3306, 3389, 5432, the tripwire
+#     ports, or 3000/8000 (used internally by the dashboard).
+#   * DASHBOARD_BIND has no effect: the dashboard (7777) and API (7778)
+#     listen on every host interface.  Restrict them with a host firewall if
+#     the honeypot shares a network with the machines it watches.
+#   * the unprivileged service user needs NET_RAW and NET_BIND_SERVICE as
+#     ambient capabilities; start.sh grants the ones listed in
+#     HONEYOS_AMBIENT_CAPS when it drops root.
+services:
+  honeyos:
+    network_mode: host
+    ports: !reset []
+    cap_add:
+      - NET_RAW
+      - NET_BIND_SERVICE
+    environment:
+      - HONEYOS_AMBIENT_CAPS=net_raw,net_bind_service
+      - ICMP_SENSOR_ENABLED=true
+      # Listeners on their standard ports (what attackers see).
+      - SSH_HONEYPOT_PORT=22
+      - HTTP_HONEYPOT_PORT=80
+      - HTTPS_HONEYPOT_PORT=443
+      - TELNET_HONEYPOT_PORT=23
+      - FTP_HONEYPOT_PORT=21
+      - MYSQL_HONEYPOT_PORT=3306
+      - POSTGRESQL_HONEYPOT_PORT=5432
+      - DNS_HONEYPOT_PORT=53
+      - SMB_HONEYPOT_PORT=445
+      - RDP_HONEYPOT_PORT=3389
+      - SSH_EXTERNAL_PORT=22
+      - HTTP_EXTERNAL_PORT=80
+      - HTTPS_EXTERNAL_PORT=443
+      - TELNET_EXTERNAL_PORT=23
+      - FTP_EXTERNAL_PORT=21
+      - MYSQL_EXTERNAL_PORT=3306
+      - POSTGRESQL_EXTERNAL_PORT=5432
+      - DNS_EXTERNAL_PORT=53
+      - SMB_EXTERNAL_PORT=445
+      - RDP_EXTERNAL_PORT=3389
+      - TRIPWIRE_TCP_PORTS=135,139,1433,1521,2375,5900,5985,6379,8888,9200,11211,27017
+      - TRIPWIRE_UDP_PORTS=161,1900,5060

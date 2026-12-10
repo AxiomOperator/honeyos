@@ -13,19 +13,47 @@ APP_USER=honeyos
 # Started as root only to hand /data to the service user: it is a host
 # bind mount, and installs from older versions created it root-owned.
 if [ "$(id -u)" = "0" ]; then
-    mkdir -p /data/certs
+    # Root here has CAP_CHOWN but not CAP_DAC_OVERRIDE, so it can't write
+    # into a /data owned by some other host user: take ownership of the
+    # directory itself first, and create anything inside it after dropping.
+    chown "$APP_USER:$APP_USER" /data
     find /data \! -user "$APP_USER" -exec chown "$APP_USER:$APP_USER" {} + 2>/dev/null || true
     # No --bounding-set here: dropping it needs CAP_SETPCAP, which compose
     # drops, and the container then crash-loops.  It isn't needed: switching
     # to a non-root uid clears every effective and permitted capability, and
     # no-new-privileges stops them being regained.
+    #
+    # Host-sensor mode (docker-compose.host-sensor.yml) sets
+    # HONEYOS_AMBIENT_CAPS so the service user keeps NET_RAW (ICMP/ARP
+    # sensor) and NET_BIND_SERVICE (standard ports without port mapping).
+    # Only those two are ever granted, whatever the variable says.
+    caps=()
+    IFS=',' read -r -a wanted <<< "${HONEYOS_AMBIENT_CAPS:-}"
+    for cap in "${wanted[@]}"; do
+        cap=$(echo "$cap" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
+        case "$cap" in
+            net_raw|net_bind_service) caps+=("+$cap") ;;
+            "") ;;
+            *) echo "WARNING: ignoring capability '$cap' in HONEYOS_AMBIENT_CAPS" >&2 ;;
+        esac
+    done
+    capset="-all"
+    if [ "${#caps[@]}" -gt 0 ]; then
+        capset="-all,$(IFS=','; echo "${caps[*]}")"
+    fi
     exec setpriv --reuid="$APP_USER" --regid="$APP_USER" --init-groups \
-        --inh-caps=-all "$0" "$@"
+        --inh-caps="$capset" --ambient-caps="$capset" "$0" "$@"
 fi
 
 # setpriv keeps root's environment, so HOME still points at /root, which
 # this user can't write (gunicorn's control socket lives under $HOME).
 export HOME=/tmp
+
+if ! mkdir -p /data/certs 2>/dev/null || [ ! -w /data ]; then
+    echo "ERROR: /data is not writable by the $APP_USER user (uid $(id -u))." >&2
+    echo "       On the host: sudo chown -R $(id -u):$(id -g) <install dir>/data" >&2
+    exit 1
+fi
 
 # ── Generate Caddyfile based on TLS config ───────────────────────────
 TLS_CERT="${TLS_CERT:-internal}"

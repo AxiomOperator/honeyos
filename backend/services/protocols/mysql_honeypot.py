@@ -14,6 +14,7 @@ import struct
 import threading
 from datetime import datetime, timezone
 
+from services import persona as personas
 from services.protocols._common import (
     Deadline,
     accept_loop,
@@ -30,7 +31,8 @@ logger = logging.getLogger(__name__)
 MAX_PACKET_BYTES = 1 << 20
 
 
-def _build_greeting_packet(connection_id: int) -> bytes:
+def _build_greeting_packet(connection_id: int,
+                           version: str = "5.7.38-log") -> bytes:
     """
     Build a MySQL server greeting (HandshakeV10) packet.
 
@@ -38,7 +40,7 @@ def _build_greeting_packet(connection_id: int) -> bytes:
                page_protocol_connection_phase_packets_protocol_handshake_v10.html
     """
     protocol_version = 10
-    server_version = b"5.7.38-log\x00"
+    server_version = version.encode("ascii", errors="replace")[:60] + b"\x00"
     thread_id = struct.pack("<I", connection_id)
     # auth-plugin-data part 1 (8 bytes)
     salt_part1 = os.urandom(8)
@@ -225,7 +227,7 @@ _SYSTEM_VARIABLES: dict[str, str] = {
 
 
 def _query_resultset(query: str, seq: int, status_flags: int,
-                     database: str) -> bytes | None:
+                     database: str, variables: dict[str, str] | None = None) -> bytes | None:
     """Return wire bytes for queries that expect a tabular result, else *None*.
 
     Handles the handful of probe queries bots and clients issue right after
@@ -254,7 +256,7 @@ def _query_resultset(query: str, seq: int, status_flags: int,
         if var == "autocommit":
             val = "ON" if (status_flags & _SERVER_STATUS_AUTOCOMMIT) else "OFF"
         else:
-            val = _SYSTEM_VARIABLES.get(var, "")
+            val = (variables or _SYSTEM_VARIABLES).get(var, "")
         # Use the original token as the column alias, like a real server.
         col = query.split()[1].rstrip(";")
         return _build_resultset(seq, [col], [[val]], status_flags)
@@ -267,7 +269,8 @@ def _query_resultset(query: str, seq: int, status_flags: int,
     return None
 
 
-def _describe_query_result(query: str, database: str) -> str:
+def _describe_query_result(query: str, database: str,
+                           variables: dict[str, str] | None = None) -> str:
     """Return a human-readable description of the result set for replay."""
     upper = query.upper().strip().rstrip(";").strip()
     if upper in ("SHOW DATABASES", "SHOW SCHEMAS"):
@@ -277,7 +280,7 @@ def _describe_query_result(query: str, database: str) -> str:
     m = _RE_SELECT_VAR.match(query)
     if m:
         var = m.group(1).lower()
-        val = _SYSTEM_VARIABLES.get(var, "")
+        val = (variables or _SYSTEM_VARIABLES).get(var, "")
         return f"{m.group(1)} = {val}"
     if _RE_SELECT_DATABASE.match(query):
         return database or "(NULL)"
@@ -353,6 +356,16 @@ class MySQLHoneypot:
         self._conn_counter = 0
         self._counter_lock = threading.Lock()
         self.bound = threading.Event()
+        # Version strings and host name of the configured device persona.
+        self.persona = personas.for_protocol("mysql", self.config)
+        self.version = self.persona.get("version") or _SYSTEM_VARIABLES["version"]
+        self.variables = {
+            **_SYSTEM_VARIABLES,
+            "version": self.version,
+            "version_comment": self.persona.get("version_comment")
+            or _SYSTEM_VARIABLES["version_comment"],
+            "hostname": self.persona.get("hostname") or _SYSTEM_VARIABLES["hostname"],
+        }
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -400,7 +413,7 @@ class MySQLHoneypot:
             deadline.apply(client_sock)
 
             # Send greeting
-            greeting = _build_greeting_packet(conn_id)
+            greeting = _build_greeting_packet(conn_id, self.version)
             client_sock.sendall(greeting)
 
             # Read auth response
@@ -495,11 +508,12 @@ class MySQLHoneypot:
                     # Queries that expect a tabular result set (SHOW, SELECT)
                     # get a proper column/row response; everything else gets OK.
                     resultset = _query_resultset(
-                        query, seq + 1, status_flags, database,
+                        query, seq + 1, status_flags, database, self.variables,
                     )
                     if resultset is not None:
                         client_sock.sendall(resultset)
-                        reply_text = _describe_query_result(query, database)
+                        reply_text = _describe_query_result(query, database,
+                                                            self.variables)
                     else:
                         client_sock.sendall(_build_ok_packet(seq + 1, status_flags))
                         reply_text = "OK"

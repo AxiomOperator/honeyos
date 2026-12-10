@@ -39,6 +39,26 @@ def free_port(kind=socket.SOCK_STREAM) -> int:
         return s.getsockname()[1]
 
 
+def free_port_tcp_udp(attempts: int = 50) -> int:
+    """A port free for both TCP and UDP (the DNS honeypot binds both).
+
+    A port the OS hands out as free for TCP can still be taken -- or, on
+    Windows, reserved (WSAEACCES, 10013) -- for UDP, so check both binds.
+    """
+    # Bind where the honeypot does (0.0.0.0), for both transports.
+    for _ in range(attempts):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as t:
+                t.bind(("0.0.0.0", 0))
+                port = t.getsockname()[1]
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+                    u.bind(("0.0.0.0", port))
+        except OSError:
+            continue
+        return port
+    raise RuntimeError("no port free for both TCP and UDP")
+
+
 def start(listener, timeout: float = 5.0):
     """Run ``listener.run`` in a daemon thread and wait until it is bound."""
     thread = threading.Thread(target=listener.run, daemon=True)

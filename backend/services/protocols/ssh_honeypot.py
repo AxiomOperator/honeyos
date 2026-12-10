@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 
 import paramiko
 
+from services import persona as personas
+from services.protocols import auth_policy
 from services.protocols._common import (
     MAX_LINE_BYTES,
     Deadline,
@@ -22,6 +24,48 @@ from services.protocols._common import (
 from utils.helpers import classify_auth_severity
 
 logger = logging.getLogger(__name__)
+
+
+class _ParamikoNoiseFilter(logging.Filter):
+    """Turn paramiko's per-connection handshake failures into one line.
+
+    When a client fails the SSH handshake (a port scanner that sends no
+    banner, a TLS probe, garbage) paramiko's transport thread logs
+    ``Exception (server): ...`` at ERROR followed by the traceback, one
+    ERROR record per line.  That is routine for a honeypot: the first line
+    is logged at INFO and the traceback that follows it in the same thread
+    is dropped.  Other paramiko errors are left alone.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._local = threading.local()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno < logging.ERROR:
+            return True
+        message = record.getMessage()
+        if message.startswith("Exception (server):"):
+            self._local.in_traceback = True
+            record.levelno, record.levelname = logging.INFO, "INFO"
+            record.msg, record.args = "SSH handshake failed: %s", (
+                message.split(":", 1)[1].strip(),)
+            return True
+        # Every later ERROR line from this transport thread is the traceback.
+        return not getattr(self._local, "in_traceback", False)
+
+
+_PARAMIKO_FILTER = _ParamikoNoiseFilter()
+
+
+def install_paramiko_log_filter() -> None:
+    """Attach the noise filter to paramiko's transport logger (idempotent)."""
+    log = logging.getLogger("paramiko.transport")
+    if _PARAMIKO_FILTER not in log.filters:
+        log.addFilter(_PARAMIKO_FILTER)
+
+
+install_paramiko_log_filter()
 
 # How long a client may take, after the channel opens, to ask for a shell
 # or an exec command.
@@ -64,10 +108,13 @@ def get_host_key() -> paramiko.RSAKey:
 
 
 class _ServerInterface(paramiko.ServerInterface):
-    """Paramiko ServerInterface that accepts any credentials."""
+    """Paramiko ServerInterface that records every login attempt and lets
+    the auth policy decide which one succeeds."""
 
-    def __init__(self, event_processor, session_recorder, client_addr, app, port):
+    def __init__(self, event_processor, session_recorder, client_addr, app, port,
+                 gate: auth_policy.AuthGate | None = None):
         super().__init__()
+        self.gate = gate or auth_policy.AuthGate("always", 1)
         self.event_processor = event_processor
         self.session_recorder = session_recorder
         self.client_addr = client_addr
@@ -82,9 +129,12 @@ class _ServerInterface(paramiko.ServerInterface):
     # -- auth callbacks ---------------------------------------------------
 
     def check_auth_password(self, username, password):
-        self.username = username
-        self.password = password
-        logger.info("SSH auth  user=%s  pass=%s  from=%s", username, password, self.client_addr[0])
+        accepted = self.gate.attempt(username, password)
+        if accepted:
+            self.username = username
+            self.password = password
+        logger.info("SSH auth  user=%s  pass=%s  from=%s  accepted=%s",
+                    username, password, self.client_addr[0], accepted)
 
         if self.event_processor and self.app:
             with self.app.app_context():
@@ -95,10 +145,11 @@ class _ServerInterface(paramiko.ServerInterface):
                     "source_port": self.client_addr[1],
                     "destination_port": self.port,
                     "severity": classify_auth_severity(username, password),
-                    "details": {"username": username, "password": password},
+                    "details": {"username": username, "password": password,
+                                "accepted": accepted, "attempt": self.gate.attempts},
                 })
 
-        return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_SUCCESSFUL if accepted else paramiko.AUTH_FAILED
 
     def check_channel_request(self, kind, chanid):
         if kind == "session":
@@ -181,6 +232,12 @@ class SSHHoneypot:
         self._server_socket: socket.socket | None = None
         self._stop_event = threading.Event()
         self.bound = threading.Event()
+        # Banner, prompt and command output of the configured device persona.
+        self.persona = personas.for_protocol("ssh", self.config)
+
+    def responses(self) -> dict[str, str]:
+        """Command -> output for this persona (falls back to the defaults)."""
+        return self.persona.get("commands") or self.COMMAND_RESPONSES
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -211,10 +268,32 @@ class SSHHoneypot:
     # Connection handler
     # ------------------------------------------------------------------
 
+    def _emit_probe_event(self, addr: tuple, transport, exc: BaseException) -> None:
+        """``connection`` event for a client that failed the SSH handshake."""
+        client_version = ""
+        try:
+            client_version = (transport.remote_version or "") if transport else ""
+        except Exception:
+            pass
+        safe_process_event(self.event_processor, {
+            "event_type": "connection",
+            "protocol": "ssh",
+            "source_ip": addr[0],
+            "source_port": addr[1],
+            "destination_port": self.port,
+            "severity": "low",
+            "details": {
+                "handshake_completed": False,
+                "client_version": client_version[:200],
+                "error": (str(exc) or type(exc).__name__)[:200],
+            },
+        })
+
     def _handle_client(self, client_sock: socket.socket, addr: tuple) -> None:
         from models import db as _db
         transport = None
         session_id = None
+        handshake_done = False
         deadline = Deadline()
         # Paramiko reads the socket in its own thread, so the absolute
         # deadline is enforced by shutting the socket down when it passes.
@@ -224,12 +303,15 @@ class SSHHoneypot:
             ctx.push()
         try:
             transport = paramiko.Transport(client_sock)
-            transport.local_version = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6"
+            transport.local_version = (self.persona.get("version")
+                                       or "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10")
             transport.add_server_key(get_host_key())
             server = _ServerInterface(
-                self.event_processor, self.session_recorder, addr, self.app, self.port
+                self.event_processor, self.session_recorder, addr, self.app, self.port,
+                gate=auth_policy.new_gate("ssh", self.config),
             )
             transport.start_server(server=server)
+            handshake_done = True
 
             channel = transport.accept(timeout=20)
             if channel is None:
@@ -247,9 +329,11 @@ class SSHHoneypot:
                 self._run_exec(channel, server.exec_command, addr, session_id)
                 return
 
-            # Send banner
-            channel.send(f"Welcome to {self.FAKE_BANNER}\r\n")
-            prompt = f"root@{self.FAKE_HOSTNAME}:~# "
+            # Send the persona's login message and prompt
+            motd = self.persona.get("motd", f"Welcome to {self.FAKE_BANNER}\n")
+            if motd:
+                channel.send(motd.replace("\n", "\r\n"))
+            prompt = self.persona.get("prompt") or f"root@{self.FAKE_HOSTNAME}:~# "
             channel.send(prompt)
 
             command_buffer = ""
@@ -294,8 +378,15 @@ class SSHHoneypot:
                         command_buffer += char
                         channel.send(char)
 
-        except (paramiko.SSHException, EOFError, ConnectionResetError, BrokenPipeError, OSError):
-            logger.debug("SSH connection lost for %s (scanner/probe)", addr[0])
+        except (paramiko.SSHException, EOFError, ConnectionResetError, BrokenPipeError,
+                OSError) as exc:
+            if handshake_done:
+                logger.debug("SSH connection lost for %s", addr[0])
+            else:
+                # A scanner or probe: it connected but never completed the
+                # SSH handshake (often it sends no banner at all).
+                logger.info("SSH probe from %s: %s", addr[0], exc or type(exc).__name__)
+                self._emit_probe_event(addr, transport, exc)
         except Exception:
             logger.exception("SSH handler error for %s", addr)
         finally:
@@ -330,6 +421,19 @@ class SSHHoneypot:
             finally:
                 channel.close()
 
+    def _fallback_response(self, command: str) -> str:
+        """Output for a command the persona has no canned answer for."""
+        parts = command.split()
+        base_cmd = parts[0] if parts else command
+        unix = bool(self.persona.get("uname", "x"))  # non-Unix personas have no uname
+        if unix and base_cmd == "cd":
+            return ""
+        if unix and base_cmd in ("cat", "less", "more"):
+            target = parts[-1] if len(parts) > 1 else ""
+            return f"{base_cmd}: {target}: No such file or directory\n"
+        template = self.persona.get("unknown_command") or "bash: {cmd}: command not found\n"
+        return template.replace("{cmd}", base_cmd if unix else command)
+
     def _execute_fake_command(self, channel, command: str, addr: tuple,
                               session_id: str | None, pty: bool = True) -> None:
         """Process a command and send a fake response."""
@@ -353,18 +457,9 @@ class SSHHoneypot:
             channel.close()
             return
 
-        response = self.COMMAND_RESPONSES.get(command)
+        response = self.responses().get(command)
         if response is None:
-            # Try prefix match (e.g., "ls /tmp")
-            base_cmd = command.split()[0] if command.split() else command
-            if base_cmd in ("cd",):
-                response = ""
-            elif base_cmd in ("cat", "less", "more"):
-                response = f"cat: {command.split()[-1] if len(command.split()) > 1 else ''}: No such file or directory\n"
-            elif base_cmd in ("wget", "curl"):
-                response = f"bash: {base_cmd}: command not found\n"
-            else:
-                response = f"bash: {command}: command not found\n"
+            response = self._fallback_response(command)
 
         channel.send(response.replace("\n", "\r\n") if pty else response)
 

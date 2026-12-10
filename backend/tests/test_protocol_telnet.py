@@ -12,6 +12,10 @@ def _make_telnet():
     return TelnetHoneypot(port=0)
 
 
+# Host name of the default (ubuntu-server) persona.
+HOST = "srv-app01"
+
+
 class TestExecuteSingle:
     def test_known_command(self):
         hp = _make_telnet()
@@ -29,7 +33,8 @@ class TestExecuteSingle:
         hp = _make_telnet()
         output, ok = hp._execute_single("uname -a")
         assert "Linux" in output
-        assert "armv7l" in output
+        # Architecture follows the persona (x86_64 for ubuntu-server).
+        assert "x86_64" in output
 
     def test_unknown_command(self):
         hp = _make_telnet()
@@ -122,27 +127,27 @@ class TestExecuteLine:
         hp = _make_telnet()
         output = hp._execute_line("whoami; hostname")
         assert "admin" in output
-        assert "gateway" in output
+        assert HOST in output
 
     def test_and_chain_both_succeed(self):
         hp = _make_telnet()
         output = hp._execute_line("whoami && hostname")
         assert "admin" in output
-        assert "gateway" in output
+        assert HOST in output
 
     def test_and_chain_first_fails(self):
         hp = _make_telnet()
         output = hp._execute_line("nonexistent_cmd && hostname")
         assert "not found" in output
         # hostname should NOT execute because first failed
-        assert "gateway" not in output
+        assert HOST not in output
 
     def test_or_chain_first_succeeds(self):
         hp = _make_telnet()
         output = hp._execute_line("whoami || hostname")
         assert "admin" in output
         # hostname should NOT execute because first succeeded
-        assert "gateway" not in output
+        assert HOST not in output
 
     def test_or_chain_first_fails(self):
         hp = _make_telnet()

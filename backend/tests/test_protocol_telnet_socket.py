@@ -12,13 +12,17 @@ from services.protocols.telnet_honeypot import TelnetHoneypot, TelnetStream
 from tests._listener import RecordingProcessor, free_port, recv_until, start, wait_for
 
 IAC, DO, WILL, SB, SE = 255, 253, 251, 250, 240
+# Shell prompt of the default (ubuntu-server) persona.
+PROMPT = b":~$ "
 
 
 @pytest.fixture()
 def telnet(app):
     processor = RecordingProcessor()
     throttler = ConnectionThrottler()
-    hp = TelnetHoneypot(port=free_port(), event_processor=processor, app=app,
+    # These tests exercise line handling, not the login policy.
+    hp = TelnetHoneypot(port=free_port(), config={"auth_policy": "always"},
+                        event_processor=processor, app=app,
                         connection_throttler=throttler)
     start(hp)
     yield hp, processor, throttler
@@ -32,8 +36,10 @@ def _connect(hp):
 
 
 def _auth(processor):
+    """Username and password of the last login attempt."""
     assert wait_for(lambda: processor.of_type("authentication"))
-    return processor.of_type("authentication")[-1]["details"]
+    details = processor.of_type("authentication")[-1]["details"]
+    return {"username": details["username"], "password": details["password"]}
 
 
 class TestLogin:
@@ -43,7 +49,7 @@ class TestLogin:
         s.sendall(b"admin\r\n")
         recv_until(s, b"Password: ")
         s.sendall(b"hunter2\r\n")
-        recv_until(s, b"gateway> ")
+        recv_until(s, PROMPT)
         s.close()
         assert _auth(processor) == {"username": "admin", "password": "hunter2"}
 
@@ -64,7 +70,7 @@ class TestLogin:
         s.sendall(b"root\r\x00")
         recv_until(s, b"Password: ")
         s.sendall(b"toor\r\x00")
-        recv_until(s, b"gateway> ")
+        recv_until(s, PROMPT)
         s.sendall(b"id\r\x00")
         recv_until(s, b"uid=0")
         s.close()
@@ -76,7 +82,7 @@ class TestLogin:
         s = socket.create_connection(("127.0.0.1", hp.port), timeout=5)
         # A bot that sends its credentials without waiting for negotiation.
         s.sendall(b"admin\r\npass\r\n")
-        recv_until(s, b"gateway> ")
+        recv_until(s, PROMPT)
         s.close()
         assert _auth(processor) == {"username": "admin", "password": "pass"}
 
@@ -87,7 +93,7 @@ class TestLogin:
                   + bytes([IAC, SB, 24, 0]) + b"xterm" + bytes([IAC, SE]) + b"\r\n")
         recv_until(s, b"Password: ")
         s.sendall(b"p" + bytes([IAC, IAC]) + b"w\r\n")
-        recv_until(s, b"gateway> ")
+        recv_until(s, PROMPT)
         s.close()
         details = _auth(processor)
         assert details["username"] == "admin"
@@ -126,8 +132,8 @@ class TestLimits:
         assert wait_for(lambda: throttler.get_global_active() == 0)
 
     def test_db_failure_does_not_kill_session(self, app):
-        hp = TelnetHoneypot(port=free_port(), event_processor=RecordingProcessor(fail=True),
-                            app=app)
+        hp = TelnetHoneypot(port=free_port(), config={"auth_policy": "always"},
+                            event_processor=RecordingProcessor(fail=True), app=app)
         start(hp)
         try:
             s = _connect(hp)

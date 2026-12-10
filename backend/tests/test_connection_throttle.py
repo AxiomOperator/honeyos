@@ -84,7 +84,7 @@ class TestTrackConnect:
         assert throttler._active.get("10.0.0.1") == 1
 
     @patch("services.connection_throttle.Config")
-    def test_blocks_at_connection_limit(self, mock_config):
+    def test_refuses_over_limit_without_blocking(self, mock_config):
         mock_config.MAX_CONNECTIONS_PER_IP = 2
         mock_config.THROTTLE_BLOCK_SECONDS = 60
         mock_config.MAX_TOTAL_CONNECTIONS = 200
@@ -92,9 +92,17 @@ class TestTrackConnect:
 
         assert throttler.track_connect("10.0.0.1", "ssh") is True
         assert throttler.track_connect("10.0.0.1", "ssh") is True
-        # Third connection exceeds limit
+        # Third concurrent connection is refused...
         assert throttler.track_connect("10.0.0.1", "ssh") is False
-        assert throttler.is_blocked("10.0.0.1", "ssh") is True
+        assert throttler.per_ip_refusals == 1
+        # ...but nothing is blocked (a parallel scan must not lock ports out)
+        assert throttler.is_blocked("10.0.0.1", "ssh") is False
+        assert throttler.get_all_blocked() == []
+        # Once a connection closes, the next one is accepted again.
+        throttler.track_disconnect("10.0.0.1")
+        assert throttler.track_connect("10.0.0.1", "ssh") is True
+        # The refused attempt released its global slot.
+        assert throttler.get_global_active() == 2
 
 
 class TestTrackDisconnect:

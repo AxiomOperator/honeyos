@@ -1,5 +1,6 @@
 """Socket-level tests for the SSH honeypot: exec requests, timeouts, host key."""
 
+import logging
 import socket
 import time
 
@@ -24,7 +25,9 @@ def host_key_dir(tmp_path, monkeypatch):
 def ssh(app):
     processor = RecordingProcessor()
     throttler = ConnectionThrottler()
-    hp = SSHHoneypot(port=free_port(), event_processor=processor, app=app,
+    # These tests exercise the shell, not the login policy: let them in.
+    hp = SSHHoneypot(port=free_port(), config={"auth_policy": "always"},
+                     event_processor=processor, app=app,
                      connection_throttler=throttler)
     start(hp, timeout=30)
     yield hp, processor, throttler
@@ -133,3 +136,33 @@ def test_silent_tcp_client_does_not_block_listener(ssh):
         client.close()
     finally:
         silent.close()
+
+
+def test_scanner_without_banner_is_one_line_and_one_event(ssh, caplog):
+    """A port scanner that sends no SSH banner: a connection event, no
+    paramiko ERROR traceback in the log."""
+    hp, processor, _ = ssh
+    caplog.set_level(logging.DEBUG)
+    s = socket.create_connection(("127.0.0.1", hp.port), timeout=5)
+    s.sendall(b"GET / HTTP/1.0\r\n\r\n")
+    s.close()
+    assert wait_for(lambda: processor.of_type("connection"), timeout=20)
+    event = processor.of_type("connection")[0]
+    assert event["details"]["handshake_completed"] is False
+    assert event["severity"] == "low"
+    time.sleep(0.2)
+    errors = [r for r in caplog.records if r.name.startswith("paramiko") and r.levelno >= logging.ERROR]
+    assert errors == []
+    assert any("SSH handshake failed" in r.getMessage() or "SSH probe" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_paramiko_filter_keeps_other_errors():
+    flt = ssh_mod._ParamikoNoiseFilter()
+    other = logging.LogRecord("paramiko.transport", logging.ERROR, "", 0, "Unknown exception: x", None, None)
+    assert flt.filter(other) and other.levelno == logging.ERROR
+    first = logging.LogRecord("paramiko.transport", logging.ERROR, "", 0,
+                              "Exception (server): Error reading SSH protocol banner", None, None)
+    assert flt.filter(first) and first.levelno == logging.INFO
+    tb = logging.LogRecord("paramiko.transport", logging.ERROR, "", 0, "Traceback (most recent call last):", None, None)
+    assert not flt.filter(tb)

@@ -25,7 +25,7 @@ from services.protocols.dns_honeypot import (
     _encode_name,
     _parse_query,
 )
-from tests._listener import FakeApp, RecordingProcessor, free_port, start, wait_for
+from tests._listener import FakeApp, RecordingProcessor, free_port, free_port_tcp_udp, start, wait_for
 
 EXAMPLE = b"\x07example\x03com\x00"
 
@@ -169,7 +169,7 @@ class TestLiveListener:
     @pytest.fixture()
     def dns(self):
         processor = RecordingProcessor()
-        hp = DNSHoneypot(port=free_port(), event_processor=processor, app=FakeApp())
+        hp = DNSHoneypot(port=free_port_tcp_udp(), event_processor=processor, app=FakeApp())
         thread = start(hp)
         yield hp, processor
         hp.stop()
@@ -185,7 +185,7 @@ class TestLiveListener:
         assert struct.unpack("!H", resp[:2])[0] == 0x4242
 
     def test_db_errors_do_not_kill_loop(self):
-        hp = DNSHoneypot(port=free_port(), event_processor=RecordingProcessor(fail=True),
+        hp = DNSHoneypot(port=free_port_tcp_udp(), event_processor=RecordingProcessor(fail=True),
                          app=FakeApp())
         start(hp)
         try:
@@ -223,7 +223,7 @@ class TestLiveListener:
 
     def test_tcp_uses_throttler(self):
         throttler = ConnectionThrottler()
-        hp = DNSHoneypot(port=free_port(), connection_throttler=throttler)
+        hp = DNSHoneypot(port=free_port_tcp_udp(), connection_throttler=throttler)
         start(hp)
         try:
             s = socket.create_connection(("127.0.0.1", hp.port))

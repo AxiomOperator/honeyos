@@ -55,7 +55,7 @@ class TestConcurrency:
             conn.request("GET", "/login")
             resp = conn.getresponse()
             assert resp.status == 200
-            assert b"System Login" in resp.read()
+            assert b"password" in resp.read().lower()  # persona login page
         finally:
             idle.close()
 
